@@ -57,14 +57,17 @@ Measured directly between DDR5 system RAM and RTX 5080 GDDR7 over the active PCI
 | `12 MiB` (1 expert slice) | `0.368 ms` | `34.24 GB/s` | `0.281 ms` | `44.73 GB/s` |
 | `192 MiB` (16-expert burst) | `8.096 ms` | `24.87 GB/s` | `4.902 ms` | `41.07 GB/s` |
 
-### Table 1: 4-Way Architectural Ablation (`K = 16` Slots/Layer)
+### Table 1: 4-Way Architectural Ablation (`K = 16` Slots/Layer) vs. Resident Baseline
 
 | Configuration | Peak VRAM (GiB) | Overall Decode Hit Rate (%) | Deep Layer L13-L15 Hit Rate (%) | Exposed PCIe Stall (ms/tok) | Throughput (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| Unmodified OLMoE (Resident VRAM)* | 14.41 | N/A (100% resident) | N/A (100% resident) | 0.00 | 58.66 |
 | Naive Sync Offload | 6.43 | 0.00% | 0.00% | 24.34 | 23.93 |
 | Static Popularity Cache | 6.43 | 67.40% | 67.94% | 9.15 | 30.02 |
 | PreGate (ScoutNet Only) | 6.43 | 84.54% | 81.52% | 7.81 | 29.03 |
 | PreGate (Full Triple-AI) | 6.43 | 85.30% | 84.58% | 7.56 | 28.71 |
+
+*\*Reference compute ceiling with all 64 experts per layer resident in VRAM (no offloading).*
 
 *Key Systems Finding:* Lookahead prefetching consistently improves cache hit rates (`+17.90` percentage points over `Static Popularity Cache` overall; `+3.06` percentage points in `L13-L15` from `DriftGuard` over `ScoutNet` alone) and drops exposed PCIe wire stalls from `24.34 ms/tok` (`Naive Sync`) and `9.15 ms/tok` (`Static Popularity`) down to `7.56 ms/tok` (of which only `31.09 ms` total / `0.097 ms/tok` is stream wait stall, with the remainder from synchronous unpredicted cache misses). On this native PCIe Gen 5 x16 testbed (`44.73 GB/s` pinned), however, Python-level WDDM host-device synchronization (`top_k.cpu()` in `ScoutNet` and `cos_sim.item()` in `DriftGuard`) adds roughly `2-3 ms/tok` of host launch latency, allowing `Static Popularity Cache` (`30.02 tok/s`) to retain a narrow end-to-end throughput edge over `Full Triple-AI` (`28.71 tok/s`) at `K=16` while `PreGate` achieves lower wire stall (`7.56` vs. `9.15 ms/tok`).
 
@@ -131,6 +134,10 @@ python scripts/03_async_engine.py          # pass --recalibrate to force DriftGu
 
 # Stage 4: Run PCIe bandwidth probe, 4-way ablation (K=16), and Pareto sweep (K=8..24)
 python scripts/04_benchmark.py             # pass --plot-only to regenerate plots from results/benchmark_results.json
+
+# Stage 5: Launch interactive chat with live VRAM/RAM/expert telemetry or compare vs. regular OLMoE
+python scripts/05_chat.py --k 16
+python scripts/05_chat.py --compare --k 16 --prompt "Explain asynchronous CUDA streams:"
 ```
 
 ### Repository Structure
@@ -141,7 +148,8 @@ PreGate/
 │   ├── 01_inspect_and_harvest.py
 │   ├── 02_train_scout.py
 │   ├── 03_async_engine.py
-│   └── 04_benchmark.py
+│   ├── 04_benchmark.py
+│   └── 05_chat.py
 ├── results/
 │   └── benchmark_results.json
 ├── assets/
@@ -160,6 +168,7 @@ PreGate/
 | `scripts/02_train_scout.py` | Trains 2-layer `ScoutNet` (`BCEWithLogitsLoss`, sequence-aware split) and renders `assets/scout_training_metrics.png`. |
 | `scripts/03_async_engine.py` | Zero-copy `safetensors` streaming loader, `PinnedExpertPool`, `VRAMExpertCache`, `PreGateCoordinator`, and `DriftGuard` calibration. |
 | `scripts/04_benchmark.py` | Subprocess-isolated PCIe bandwidth probe, 4-way architectural ablation (`K=16`), and Pareto frontier sweep (`K=8..24`). |
+| `scripts/05_chat.py` | Interactive streaming chat CLI with live VRAM/RAM/expert telemetry and Regular-vs-PreGate `--compare` runner. |
 | `results/benchmark_results.json` | Raw machine-readable benchmark telemetry backing Tables 1 and 2. |
 | `assets/pregate_benchmark_results.png` | 2x2 MLSys summary figure (ablation throughput, per-layer hit rate, Pareto frontier, latency breakdown). |
 | `assets/scout_training_metrics.png` | Stage 2 `ScoutNet` convergence, Recall@K evaluation, and per-layer decay curves. |
