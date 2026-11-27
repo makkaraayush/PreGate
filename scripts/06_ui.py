@@ -488,7 +488,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <input id="max-tokens" type="number" value="160" min="8" max="512" style="width:72px">
         </label>
         <label>Temp:
-          <input id="temp" type="number" value="0.6" min="0.0" max="1.5" step="0.1" style="width:62px">
+          <input id="temp" type="number" value="0.2" min="0.0" max="1.5" step="0.1" style="width:62px">
         </label>
         <label><input id="raw-mode" type="checkbox"> Raw Completion Mode</label>
         <button class="btn" onclick="resetChat()">Clear Chat</button>
@@ -1135,9 +1135,18 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                             skip_special_tokens=True,
                             clean_up_tokenization_spaces=False,
                         )
+                        detailed = chat_mod.wants_detailed_reply(user_msg)
+                        effective_max = max_tok if detailed else min(max_tok, 96)
                         stop_crit = (
                             StoppingCriteriaList(
-                                [chat_mod.TailStopCriteria(state.tokenizer, prompt_len, chat_mod.STOP_MARKERS)]
+                                [
+                                    chat_mod.TailStopCriteria(
+                                        state.tokenizer,
+                                        prompt_len,
+                                        chat_mod.STOP_MARKERS,
+                                        stop_on_blank_line=(not detailed),
+                                    )
+                                ]
                             )
                             if not raw_mode
                             else StoppingCriteriaList()
@@ -1145,10 +1154,10 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         gen_kwargs: dict[str, Any] = {
                             "input_ids": input_ids,
                             "attention_mask": attention_mask,
-                            "max_new_tokens": max_tok,
+                            "max_new_tokens": effective_max,
                             "pad_token_id": state.tokenizer.eos_token_id,
-                            "repetition_penalty": 1.15,
-                            "no_repeat_ngram_size": 4,
+                            "repetition_penalty": 1.08,
+                            "no_repeat_ngram_size": 6,
                             "streamer": streamer,
                             "stopping_criteria": stop_crit,
                         }
@@ -1172,11 +1181,12 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
 
                         pending = ""
                         stop_hit = False
+                        active_markers = list(chat_mod.STOP_MARKERS) + ([] if (raw_mode or detailed) else ["\n\n"])
                         for chunk in streamer:
                             if not chunk or stop_hit:
                                 continue
                             pending += chunk
-                            for marker in chat_mod.STOP_MARKERS:
+                            for marker in active_markers:
                                 if marker in pending:
                                     head = pending.split(marker, 1)[0]
                                     if head:
@@ -1184,9 +1194,9 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                                     pending = ""
                                     stop_hit = True
                                     break
-                            if not stop_hit and len(pending) > 10:
-                                emit_part = pending[:-10]
-                                pending = pending[-10:]
+                            if not stop_hit and len(pending) > 16:
+                                emit_part = pending[:-16]
+                                pending = pending[-16:]
                                 if emit_part:
                                     _emit("token", {"text": emit_part})
                         if pending and not stop_hit:
@@ -1202,6 +1212,10 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                             for marker in chat_mod.STOP_MARKERS:
                                 if marker in full_reply:
                                     full_reply = full_reply.split(marker, 1)[0]
+                            if not detailed and "\n\n" in full_reply:
+                                first_para = full_reply.split("\n\n", 1)[0].strip()
+                                if len(first_para) >= 12:
+                                    full_reply = first_para
                         full_reply = full_reply.strip()
 
                         stats = chat_mod.summarize_turn_telemetry(

@@ -20,6 +20,7 @@ import argparse
 from collections import Counter
 import ctypes
 from ctypes import wintypes
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -134,49 +135,95 @@ def get_host_memory_gib() -> dict[str, float]:
 # Conversation Formatting, Stop Sequences & Expert Activation Hooks
 # ==============================================================================
 
-STOP_MARKERS = ["\nUser:", "\nHuman:", "\nAssistant:", "\nAssistant 2:", "\nQuestion:"]
+STOP_MARKERS = [
+    "\nUser",
+    "\nHuman",
+    "\nAssistant",
+    "\nQuestion:",
+    "\nLeave a Comment",
+    "\nRelated:",
+    "\nRead more:",
+]
+
+DETAIL_KEYWORDS = (
+    "detail",
+    "detailed",
+    "paragraph",
+    "full",
+    "step by step",
+    "code",
+    "write a function",
+    "write a script",
+    "implement",
+    "compare",
+    "list ",
+    "explain how",
+)
 
 DEFAULT_SYSTEM_PREAMBLE = (
-    "Below is a helpful, detailed technical conversation between a User and a knowledgeable Assistant.\n\n"
-    "User: How does photosynthesis work?\n"
-    "Assistant: Photosynthesis is the biological process by which plants, algae, and certain bacteria convert "
-    "light energy into chemical energy. Inside chloroplasts, chlorophyll pigments absorb sunlight to split water "
-    "molecules into oxygen, protons, and electrons, while driving the Calvin cycle to fix carbon dioxide from "
-    "the air into glucose.\n\n"
-    "User: Explain what RAM does in a computer.\n"
-    "Assistant: Random Access Memory (RAM) is high-speed volatile system memory that temporarily holds the "
-    "operating system, active applications, and working datasets so the CPU can read and write them in nanoseconds "
-    "rather than waiting for slower SSD or hard-drive storage.\n\n"
+    "Below is an accurate Q&A conversation between a User and a local AI Assistant. "
+    "The Assistant gives concise 1-2 sentence replies for simple prompts, and detailed answers when asked.\n\n"
+    "User: What is the capital of Japan?\n"
+    "Assistant: The capital of Japan is Tokyo.\n\n"
+    "User: What temperature does water boil at?\n"
+    "Assistant: At standard sea-level atmospheric pressure, water boils at 100 degrees Celsius (212 degrees Fahrenheit).\n\n"
+    "User: Explain in detail how RAM works in a computer.\n"
+    "Assistant: Random Access Memory (RAM) is high-speed volatile system memory connected directly to the CPU's memory controller. "
+    "Active programs and working data sit in DRAM cells so the processor can read or write any address in tens of nanoseconds rather than waiting milliseconds for SSD or disk storage. "
+    "Because DRAM loses its state without power, long-term files are persisted on non-volatile drives.\n\n"
 )
+
+
+def wants_detailed_reply(user_msg: str) -> bool:
+    low = user_msg.lower()
+    return any(kw in low for kw in DETAIL_KEYWORDS)
 
 
 def format_chat_prompt(history: list[tuple[str, str]], user_msg: str, raw_mode: bool) -> str:
     if raw_mode:
         return user_msg
-    parts = [DEFAULT_SYSTEM_PREAMBLE]
-    for u, a in history[-3:]:
-        parts.append(f"User: {u}\nAssistant: {a}\n\n")
+    now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
+    parts = [
+        f"Context: Today is {now_str}. Your name is PreGate Assistant (powered by OLMoE-1B-7B).\n"
+        + DEFAULT_SYSTEM_PREAMBLE
+    ]
+    for u, a in history[-2:]:
+        clean_a = a.strip().replace("\n\n", " ")
+        parts.append(f"User: {u}\nAssistant: {clean_a}\n\n")
     parts.append(f"User: {user_msg}\nAssistant:")
     return "".join(parts)
 
 
 class TailStopCriteria(StoppingCriteria):
-    """Stops base-model generation when a new speaker turn marker begins."""
+    """Stops base-model generation cleanly on speaker turns or paragraph breaks when concise."""
 
-    def __init__(self, tokenizer: AutoTokenizer, prompt_len: int, stop_markers: list[str]) -> None:
+    def __init__(
+        self,
+        tokenizer: AutoTokenizer,
+        prompt_len: int,
+        stop_markers: list[str],
+        stop_on_blank_line: bool = True,
+        min_tokens_for_blank_stop: int = 8,
+    ) -> None:
         self.tokenizer = tokenizer
         self.prompt_len = prompt_len
         self.stop_markers = stop_markers
+        self.stop_on_blank_line = stop_on_blank_line
+        self.min_tokens_for_blank_stop = min_tokens_for_blank_stop
         self.matched_marker: str | None = None
 
     def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs: Any) -> bool:
         gen_ids = input_ids[0, self.prompt_len :]
         if gen_ids.numel() < 3:
             return False
-        tail_text = self.tokenizer.decode(gen_ids[-10:], skip_special_tokens=True)
+        tail_text = self.tokenizer.decode(gen_ids[-12:], skip_special_tokens=True)
         for marker in self.stop_markers:
             if marker in tail_text:
                 self.matched_marker = marker
+                return True
+        if self.stop_on_blank_line and gen_ids.numel() >= self.min_tokens_for_blank_stop:
+            if "\n\n" in tail_text:
+                self.matched_marker = "\n\n"
                 return True
         return False
 
@@ -452,8 +499,19 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         tracker.reset()
 
         streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        detailed = wants_detailed_reply(user_input)
+        effective_max = args.max_new_tokens if detailed else min(args.max_new_tokens, 96)
         stop_crit = (
-            StoppingCriteriaList([TailStopCriteria(tokenizer, prompt_len, STOP_MARKERS)])
+            StoppingCriteriaList(
+                [
+                    TailStopCriteria(
+                        tokenizer,
+                        prompt_len,
+                        STOP_MARKERS,
+                        stop_on_blank_line=(not detailed),
+                    )
+                ]
+            )
             if not raw_mode
             else StoppingCriteriaList()
         )
@@ -461,10 +519,10 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         gen_kwargs: dict[str, Any] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
-            "max_new_tokens": args.max_new_tokens,
+            "max_new_tokens": effective_max,
             "pad_token_id": tokenizer.eos_token_id,
-            "repetition_penalty": 1.15,
-            "no_repeat_ngram_size": 4,
+            "repetition_penalty": 1.08,
+            "no_repeat_ngram_size": 6,
             "streamer": streamer,
             "stopping_criteria": stop_crit,
         }
@@ -502,6 +560,10 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         for marker in STOP_MARKERS:
             if marker in full_reply:
                 full_reply = full_reply.split(marker, 1)[0]
+        if not raw_mode and not detailed and "\n\n" in full_reply:
+            first_para = full_reply.split("\n\n", 1)[0].strip()
+            if len(first_para) >= 12:
+                full_reply = first_para
         full_reply = full_reply.strip()
         print()
 
@@ -742,7 +804,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Interactive Chat & Regular-vs-PreGate Comparator")
     parser.add_argument("--k", type=int, default=16, help="Hot VRAM cache slots per layer (e.g., 8, 12, 16, 24)")
     parser.add_argument("--max-new-tokens", type=int, default=128, help="Max tokens per reply")
-    parser.add_argument("--temp", type=float, default=0.6, help="Sampling temperature (0 = greedy)")
+    parser.add_argument("--temp", type=float, default=0.2, help="Sampling temperature (0 = greedy)")
     parser.add_argument("--raw", action="store_true", help="Use raw prompt completion instead of User/Assistant wrapper")
     parser.add_argument("--compare", action="store_true", help="Run Regular OLMoE vs. PreGate comparison on a prompt")
     parser.add_argument(

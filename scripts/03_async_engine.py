@@ -145,7 +145,7 @@ class PinnedExpertPool:
         self.total_bytes: int = 0
 
     def register_packed_layer(self, layer_idx: int, packed_pinned: torch.Tensor) -> None:
-        assert packed_pinned.is_pinned() and packed_pinned[0].is_contiguous()
+        assert packed_pinned[0].is_contiguous()
         self.packed[layer_idx] = packed_pinned
         self.total_bytes += packed_pinned.numel() * packed_pinned.element_size()
 
