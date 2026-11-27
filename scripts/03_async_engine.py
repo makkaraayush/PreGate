@@ -37,7 +37,12 @@ from transformers.models.olmoe.modeling_olmoe import OlmoeRotaryEmbedding
 from transformers.utils import cached_file
 
 
-MODEL_ID = "allenai/OLMoE-1B-7B-0924"
+MODEL_PRESETS = {
+    "base": "allenai/OLMoE-1B-7B-0924",
+    "instruct": "allenai/OLMoE-1B-7B-0924-Instruct",
+}
+
+MODEL_ID = MODEL_PRESETS["base"]
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CHECKPOINTS_DIR = os.path.join(REPO_ROOT, "checkpoints")
 os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
@@ -45,6 +50,22 @@ SCOUT_CKPT_PATH = os.path.join(CHECKPOINTS_DIR, "scout_net.pt")
 DATASET_PATH = os.path.join(CHECKPOINTS_DIR, "scout_dataset.pt")
 DRIFT_CKPT_PATH = os.path.join(CHECKPOINTS_DIR, "drift_guard.pt")
 BASELINE_REF_PATH = os.path.join(CHECKPOINTS_DIR, "baseline_refs.pt")
+
+
+def configure_model_variant(model_key: str) -> str:
+    """Switch active model preset ('base' or 'instruct') and checkpoint directory cleanly."""
+    global MODEL_ID, CHECKPOINTS_DIR, SCOUT_CKPT_PATH, DATASET_PATH, DRIFT_CKPT_PATH, BASELINE_REF_PATH
+    key = model_key.lower()
+    if key not in MODEL_PRESETS:
+        raise ValueError(f"Unknown model variant '{model_key}'. Choose from {list(MODEL_PRESETS)}.")
+    MODEL_ID = MODEL_PRESETS[key]
+    CHECKPOINTS_DIR = os.path.join(REPO_ROOT, "checkpoints") if key == "base" else os.path.join(REPO_ROOT, "checkpoints", key)
+    os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
+    SCOUT_CKPT_PATH = os.path.join(CHECKPOINTS_DIR, "scout_net.pt")
+    DATASET_PATH = os.path.join(CHECKPOINTS_DIR, "scout_dataset.pt")
+    DRIFT_CKPT_PATH = os.path.join(CHECKPOINTS_DIR, "drift_guard.pt")
+    BASELINE_REF_PATH = os.path.join(CHECKPOINTS_DIR, "baseline_refs.pt")
+    return MODEL_ID
 
 RESIDENT_LAYERS = [0, 1, 2, 3]
 OFFLOADED_LAYERS = list(range(4, 16))  # Layers 4..15 (12 layers)
@@ -1149,9 +1170,11 @@ def build_pregate_engine(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Stage 3 Asynchronous MoE Runtime")
+    parser.add_argument("--model", type=str, default="base", choices=["base", "instruct"], help="Model variant")
     parser.add_argument("--recalibrate", action="store_true", help="Re-run unmodified baseline & DriftGuard training")
     parser.add_argument("--phase0-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    configure_model_variant(args.model)
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU is required.")
@@ -1165,7 +1188,7 @@ def main() -> None:
     # Run Phase 0 in a clean subprocess if recalibration is needed so Phase 1's CUDA
     # caching allocator never inherits Phase 0's 14.75 GB memory segments.
     if args.recalibrate or not (os.path.exists(DRIFT_CKPT_PATH) and os.path.exists(BASELINE_REF_PATH)):
-        subprocess.run([sys.executable, os.path.abspath(__file__), "--phase0-only"], check=True)
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--model", args.model, "--phase0-only"], check=True)
 
     baseline_refs, drift_ckpt = build_or_load_baseline_and_drift_guard(
         tokenizer=tokenizer,

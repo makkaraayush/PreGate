@@ -136,11 +136,11 @@ python scripts/03_async_engine.py          # pass --recalibrate to force DriftGu
 python scripts/04_benchmark.py             # pass --plot-only to regenerate plots from results/benchmark_results.json
 
 # Stage 5: Launch interactive chat with live VRAM/RAM/expert telemetry or compare vs. regular OLMoE
-python scripts/05_chat.py --k 16
+python scripts/05_chat.py --model auto --k 16
 python scripts/05_chat.py --compare --k 16 --prompt "Explain asynchronous CUDA streams:"
 
-# Stage 6: Launch local Web UI (streaming chat, live telemetry sidebar, and visual comparison)
-python scripts/06_ui.py --port 7860 --k 16
+# Stage 6: Launch local Web UI (streaming chat, model switcher, live telemetry, and comparison)
+python scripts/06_ui.py --model auto --port 7860 --k 16
 # Or double-click launch_ui.bat on Windows (optional arg: launch_ui.bat 24)
 ```
 

@@ -179,10 +179,47 @@ def wants_detailed_reply(user_msg: str) -> bool:
     return any(kw in low for kw in DETAIL_KEYWORDS)
 
 
-def format_chat_prompt(history: list[tuple[str, str]], user_msg: str, raw_mode: bool) -> str:
+def resolve_model_choice(choice: str, eng_mod: Any) -> str:
+    """Resolve 'auto', 'base', or 'instruct' to a configured model variant."""
+    key = choice.lower()
+    if key == "auto":
+        instruct_drift = os.path.join(eng_mod.REPO_ROOT, "checkpoints", "instruct", "drift_guard.pt")
+        instruct_scout = os.path.join(eng_mod.REPO_ROOT, "checkpoints", "instruct", "scout_net.pt")
+        if os.path.exists(instruct_drift) and os.path.exists(instruct_scout):
+            key = "instruct"
+        else:
+            key = "base"
+    eng_mod.configure_model_variant(key)
+    return key
+
+
+def format_chat_prompt(
+    history: list[tuple[str, str]],
+    user_msg: str,
+    raw_mode: bool,
+    tokenizer: Any = None,
+    model_key: str = "base",
+) -> str:
     if raw_mode:
         return user_msg
     now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
+    if model_key == "instruct" and tokenizer is not None and getattr(tokenizer, "chat_template", None):
+        messages: list[dict[str, str]] = [
+            {
+                "role": "system",
+                "content": (
+                    f"Current local date and time: {now_str}. "
+                    "You are PreGate Assistant running on AllenAI's OLMoE-1B-7B-Instruct model via predictive MoE offloading. "
+                    "Reply in 1-2 short sentences for greetings or simple factual questions, and give complete structured answers only when asked for code or detail."
+                ),
+            }
+        ]
+        for u, a in history[-6:]:
+            messages.append({"role": "user", "content": u})
+            messages.append({"role": "assistant", "content": a})
+        messages.append({"role": "user", "content": user_msg})
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+
     parts = [
         f"Context: Today is {now_str}. Your name is PreGate Assistant (powered by OLMoE-1B-7B).\n"
         + DEFAULT_SYSTEM_PREAMBLE
@@ -402,9 +439,10 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
     eng = load_engine_module()
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU is required.")
+    model_key = resolve_model_choice(args.model, eng)
     if not os.path.exists(eng.DRIFT_CKPT_PATH) or not os.path.exists(eng.SCOUT_CKPT_PATH):
         raise FileNotFoundError(
-            "Missing trained ScoutNet/DriftGuard checkpoints in checkpoints/. Run stages 01-03 first."
+            f"Missing checkpoints in {eng.CHECKPOINTS_DIR}. Run stages 01-03 (--model {model_key}) first."
         )
 
     device = torch.device("cuda")
@@ -487,8 +525,18 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
             )
             continue
 
-        prompt_text = format_chat_prompt(history, user_input, raw_mode=raw_mode)
-        enc = tokenizer(prompt_text, return_tensors="pt")
+        prompt_text = format_chat_prompt(
+            history,
+            user_input,
+            raw_mode=raw_mode,
+            tokenizer=tokenizer,
+            model_key=model_key,
+        )
+        enc = tokenizer(
+            prompt_text,
+            add_special_tokens=(model_key != "instruct" or raw_mode),
+            return_tensors="pt",
+        )
         input_ids = enc["input_ids"].to(device)
         attention_mask = enc["attention_mask"].to(device)
         prompt_len = input_ids.shape[1]
@@ -498,8 +546,13 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         coordinator.telemetry = eng.RuntimeTelemetry()
         tracker.reset()
 
-        streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
-        detailed = wants_detailed_reply(user_input)
+        streamer = TextIteratorStreamer(
+            tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
+            clean_up_tokenization_spaces=False,
+        )
+        detailed = True if model_key == "instruct" else wants_detailed_reply(user_input)
         effective_max = args.max_new_tokens if detailed else min(args.max_new_tokens, 96)
         stop_crit = (
             StoppingCriteriaList(
@@ -508,7 +561,7 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
                         tokenizer,
                         prompt_len,
                         STOP_MARKERS,
-                        stop_on_blank_line=(not detailed),
+                        stop_on_blank_line=(not detailed and model_key != "instruct"),
                     )
                 ]
             )
@@ -521,8 +574,8 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
             "attention_mask": attention_mask,
             "max_new_tokens": effective_max,
             "pad_token_id": tokenizer.eos_token_id,
-            "repetition_penalty": 1.08,
-            "no_repeat_ngram_size": 6,
+            "repetition_penalty": 1.05 if model_key == "instruct" else 1.08,
+            "no_repeat_ngram_size": 0 if model_key == "instruct" else 6,
             "streamer": streamer,
             "stopping_criteria": stop_crit,
         }
@@ -557,13 +610,14 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         out_ids = output_holder["out"]
         gen_toks = int(out_ids.shape[1] - prompt_len)
         full_reply = tokenizer.decode(out_ids[0, prompt_len:], skip_special_tokens=True)
-        for marker in STOP_MARKERS:
-            if marker in full_reply:
-                full_reply = full_reply.split(marker, 1)[0]
-        if not raw_mode and not detailed and "\n\n" in full_reply:
-            first_para = full_reply.split("\n\n", 1)[0].strip()
-            if len(first_para) >= 12:
-                full_reply = first_para
+        if not raw_mode and model_key != "instruct":
+            for marker in STOP_MARKERS:
+                if marker in full_reply:
+                    full_reply = full_reply.split(marker, 1)[0]
+            if not detailed and "\n\n" in full_reply:
+                first_para = full_reply.split("\n\n", 1)[0].strip()
+                if len(first_para) >= 12:
+                    full_reply = first_para
         full_reply = full_reply.strip()
         print()
 
@@ -586,8 +640,11 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
 # Isolated Comparison Worker & Orchestrator (--compare)
 # ==============================================================================
 
-def _run_compare_worker(mode: str, prompt: str, k_slots: int, max_new_tokens: int) -> dict[str, Any]:
+def _run_compare_worker(
+    mode: str, prompt: str, k_slots: int, max_new_tokens: int, model_key: str = "base"
+) -> dict[str, Any]:
     eng = load_engine_module()
+    resolve_model_choice(model_key, eng)
     device = torch.device("cuda")
     tokenizer = AutoTokenizer.from_pretrained(eng.MODEL_ID)
 
@@ -729,10 +786,14 @@ def _run_compare_worker(mode: str, prompt: str, k_slots: int, max_new_tokens: in
     }
 
 
-def _spawn_compare_worker(mode: str, prompt: str, k_slots: int, max_new_tokens: int) -> dict[str, Any]:
+def _spawn_compare_worker(
+    mode: str, prompt: str, k_slots: int, max_new_tokens: int, model_key: str = "base"
+) -> dict[str, Any]:
     cmd = [
         sys.executable,
         os.path.abspath(__file__),
+        "--model",
+        model_key,
         "--worker",
         mode,
         "--prompt",
@@ -749,17 +810,17 @@ def _spawn_compare_worker(mode: str, prompt: str, k_slots: int, max_new_tokens: 
     raise RuntimeError(f"Worker '{mode}' did not emit COMPARE_JSON:\n{proc.stdout}\n{proc.stderr}")
 
 
-def run_comparison(prompt: str, k_slots: int, max_new_tokens: int) -> None:
+def run_comparison(prompt: str, k_slots: int, max_new_tokens: int, model_key: str = "base") -> None:
     print("=" * 78)
-    print(f"SIDE-BY-SIDE COMPARISON: REGULAR OLMoE vs. PREGATE (K={k_slots})")
+    print(f"SIDE-BY-SIDE COMPARISON: REGULAR OLMoE ({model_key}) vs. PREGATE (K={k_slots})")
     print("=" * 78)
     print(f"Prompt ({max_new_tokens} max new tokens):\n  {prompt}\n")
 
     print("[1/2] Running Regular OLMoE-1B-7B (Full VRAM baseline)...")
-    reg = _spawn_compare_worker("regular", prompt, k_slots, max_new_tokens)
+    reg = _spawn_compare_worker("regular", prompt, k_slots, max_new_tokens, model_key=model_key)
 
     print(f"[2/2] Running PreGate Triple-AI (K={k_slots} + 9.00 GiB pinned DDR5)...")
-    pg = _spawn_compare_worker("pregate", prompt, k_slots, max_new_tokens)
+    pg = _spawn_compare_worker("pregate", prompt, k_slots, max_new_tokens, model_key=model_key)
 
     reg_toks = reg["token_ids"]
     pg_toks = pg["token_ids"]
@@ -802,8 +863,9 @@ def run_comparison(prompt: str, k_slots: int, max_new_tokens: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Interactive Chat & Regular-vs-PreGate Comparator")
+    parser.add_argument("--model", type=str, default="auto", choices=["auto", "base", "instruct"], help="Model variant")
     parser.add_argument("--k", type=int, default=16, help="Hot VRAM cache slots per layer (e.g., 8, 12, 16, 24)")
-    parser.add_argument("--max-new-tokens", type=int, default=128, help="Max tokens per reply")
+    parser.add_argument("--max-new-tokens", type=int, default=256, help="Max tokens per reply")
     parser.add_argument("--temp", type=float, default=0.2, help="Sampling temperature (0 = greedy)")
     parser.add_argument("--raw", action="store_true", help="Use raw prompt completion instead of User/Assistant wrapper")
     parser.add_argument("--compare", action="store_true", help="Run Regular OLMoE vs. PreGate comparison on a prompt")
@@ -816,13 +878,16 @@ def main() -> None:
     parser.add_argument("--worker", type=str, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
+    eng_tmp = load_engine_module()
+    resolved_model = resolve_model_choice(args.model, eng_tmp)
+
     if args.worker is not None:
-        res = _run_compare_worker(args.worker, args.prompt, args.k, args.max_new_tokens)
+        res = _run_compare_worker(args.worker, args.prompt, args.k, args.max_new_tokens, model_key=resolved_model)
         print("COMPARE_JSON:" + json.dumps(res))
         return
 
     if args.compare:
-        run_comparison(args.prompt, k_slots=args.k, max_new_tokens=args.max_new_tokens)
+        run_comparison(args.prompt, k_slots=args.k, max_new_tokens=args.max_new_tokens, model_key=resolved_model)
         return
 
     run_interactive_chat(args)

@@ -14,6 +14,7 @@ Outputs:
 
 from __future__ import annotations
 
+import argparse
 import os
 import time
 
@@ -216,6 +217,17 @@ def save_training_plot(
 
 
 def main() -> None:
+    global DATASET_PATH, CHECKPOINT_PATH, PLOT_PATH
+    parser = argparse.ArgumentParser(description="PreGate Stage 2 ScoutNet Training")
+    parser.add_argument("--model", type=str, default="base", choices=["base", "instruct"], help="Model variant to train ScoutNet for")
+    args = parser.parse_args()
+    if args.model == "instruct":
+        DATASET_PATH = os.path.join(REPO_ROOT, "checkpoints", "instruct", "scout_dataset.pt")
+        CHECKPOINT_PATH = os.path.join(REPO_ROOT, "checkpoints", "instruct", "scout_net.pt")
+        PLOT_PATH = os.path.join(REPO_ROOT, "assets", "scout_training_metrics_instruct.png")
+        os.makedirs(os.path.dirname(CHECKPOINT_PATH), exist_ok=True)
+        os.makedirs(os.path.dirname(PLOT_PATH), exist_ok=True)
+
     torch.manual_seed(SEED)
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU is required for Stage 2 ScoutNet training & latency benchmarking.")

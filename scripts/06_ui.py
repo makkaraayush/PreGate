@@ -53,11 +53,12 @@ chat_mod = _load_module("pregate_chat", os.path.join(SCRIPTS_DIR, "05_chat.py"))
 class EngineState:
     """Thread-safe holder managing the active PreGate runtime and safe unload/reload."""
 
-    def __init__(self, initial_k: int) -> None:
+    def __init__(self, initial_k: int, initial_model: str = "auto") -> None:
         self.lock = threading.Lock()
-        self.status: str = "loading"  # loading | ready | comparing | reloading | error
+        self.status: str = "loading"  # loading | ready | comparing | reloading | unloaded | error
         self.error: str | None = None
         self.k_slots: int = initial_k
+        self.model_key: str = chat_mod.resolve_model_choice(initial_model, eng)
 
         self.tokenizer: AutoTokenizer | None = None
         self.model: Any = None
@@ -70,9 +71,12 @@ class EngineState:
         self.history: list[tuple[str, str]] = []
         self.last_stats: dict[str, Any] | None = None
 
-    def load(self, k_slots: int | None = None) -> None:
+    def load(self, k_slots: int | None = None, model_key: str | None = None) -> None:
         with self.lock:
-            self._load_unlocked(k_slots if k_slots is not None else self.k_slots)
+            self._load_unlocked(
+                k_slots if k_slots is not None else self.k_slots,
+                model_key if model_key is not None else self.model_key,
+            )
 
     def unload(self) -> None:
         with self.lock:
@@ -96,17 +100,26 @@ class EngineState:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
-    def _load_unlocked(self, k_slots: int) -> None:
+    def _load_unlocked(self, k_slots: int, model_key: str | None = None) -> None:
         try:
             self.status = "loading"
             self.error = None
+            prev_model = self.model_key
+            if model_key is not None:
+                self.model_key = chat_mod.resolve_model_choice(model_key, eng)
+            else:
+                eng.configure_model_variant(self.model_key)
+            if self.model_key != prev_model:
+                self.tokenizer = None
             self.k_slots = k_slots
             self._unload_unlocked()
 
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA GPU is required.")
             if not os.path.exists(eng.DRIFT_CKPT_PATH) or not os.path.exists(eng.SCOUT_CKPT_PATH):
-                raise FileNotFoundError("Missing checkpoints in checkpoints/. Run stages 01-03 first.")
+                raise FileNotFoundError(
+                    f"Missing checkpoints in {eng.CHECKPOINTS_DIR}. Run stages 01-03 (--model {self.model_key}) first."
+                )
 
             if self.tokenizer is None:
                 self.tokenizer = AutoTokenizer.from_pretrained(eng.MODEL_ID)
@@ -165,10 +178,15 @@ class EngineState:
             with open(RESULTS_JSON_PATH, "r", encoding="utf-8") as f:
                 bench = json.load(f)
 
+        instruct_ready = os.path.exists(
+            os.path.join(eng.REPO_ROOT, "checkpoints", "instruct", "drift_guard.pt")
+        )
         return {
             "status": self.status,
             "error": self.error,
             "k_slots": self.k_slots,
+            "model_key": self.model_key,
+            "instruct_ready": instruct_ready,
             "model_id": eng.MODEL_ID,
             "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU",
             "total_vram_gib": round(total_vram, 2),
@@ -476,6 +494,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <section id="tab-chat" class="view active">
     <div class="chat-col">
       <div class="controls-bar">
+        <label>Model:
+          <select id="model-select" onchange="reloadK()">
+            <option value="base">OLMoE-1B-7B (Base)</option>
+            <option value="instruct">OLMoE-1B-7B-Instruct (Chat)</option>
+          </select>
+        </label>
         <label>VRAM Slots (K):
           <select id="k-select" onchange="reloadK()">
             <option value="8">K = 8 (~5.3 GiB)</option>
@@ -485,7 +509,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </select>
         </label>
         <label>Max Tokens:
-          <input id="max-tokens" type="number" value="160" min="8" max="512" style="width:72px">
+          <input id="max-tokens" type="number" value="256" min="8" max="512" style="width:72px">
         </label>
         <label>Temp:
           <input id="temp" type="number" value="0.2" min="0.0" max="1.5" step="0.1" style="width:62px">
@@ -626,10 +650,14 @@ function switchTab(name) {
 
 function updateGlobalStatus(data) {
   const pill = document.getElementById('status-pill');
-  pill.textContent = data.status.toUpperCase() + (data.status === 'ready' ? ` (K=${data.k_slots})` : '');
+  pill.textContent = data.status.toUpperCase() + (data.status === 'ready' ? ` (${data.model_key}, K=${data.k_slots})` : '');
   pill.className = 'pill ' + (data.status === 'ready' ? 'ready' : data.status === 'error' ? 'error' : 'busy');
   document.getElementById('gpu-pill').textContent = `${data.gpu_name} | ${data.total_vram_gib} GiB VRAM`;
   document.getElementById('k-select').value = String(data.k_slots);
+  const msel = document.getElementById('model-select');
+  msel.value = data.model_key || 'base';
+  const instOpt = msel.querySelector('option[value="instruct"]');
+  if (instOpt) instOpt.disabled = !data.instruct_ready;
 
   const pbtn = document.getElementById('power-btn');
   if (data.status === 'unloaded') {
@@ -841,13 +869,14 @@ async function resetChat() {
 async function reloadK() {
   if (isBusy) return;
   const k = Number(document.getElementById('k-select').value);
+  const modelKey = document.getElementById('model-select').value;
   isBusy = true;
-  document.getElementById('status-pill').textContent = `RELOADING (K=${k})...`;
+  document.getElementById('status-pill').textContent = `RELOADING (${modelKey}, K=${k})...`;
   document.getElementById('status-pill').className = 'pill busy';
   await fetch('/api/reload', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ k }),
+    body: JSON.stringify({ k, model: modelKey }),
   });
   isBusy = false;
   await pollStatus();
@@ -865,12 +894,13 @@ async function toggleModelPower() {
     appendMsg('assistant', 'Model unloaded. GPU VRAM and pinned DDR5 RAM have been released. Click "Load Model" anytime to resume.');
   } else {
     const k = Number(document.getElementById('k-select').value || 16);
-    document.getElementById('status-pill').textContent = `LOADING (K=${k})...`;
+    const modelKey = document.getElementById('model-select').value;
+    document.getElementById('status-pill').textContent = `LOADING (${modelKey}, K=${k})...`;
     document.getElementById('status-pill').className = 'pill busy';
     await fetch('/api/reload', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ k }),
+      body: JSON.stringify({ k, model: modelKey }),
     });
   }
   isBusy = false;
@@ -1048,10 +1078,14 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
             if parsed.path == "/api/reload":
                 req = self._read_json()
                 new_k = int(req.get("k", state.k_slots))
+                new_model = str(req.get("model", state.model_key))
                 if new_k not in (8, 12, 16, 24):
                     self._send_json(400, {"error": "Unsupported K"})
                     return
-                state.load(new_k)
+                if new_model not in ("base", "instruct"):
+                    self._send_json(400, {"error": "Unsupported model"})
+                    return
+                state.load(new_k, model_key=new_model)
                 self._send_json(200, state.snapshot())
                 return
 
@@ -1068,8 +1102,8 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                     try:
                         state.status = "comparing"
                         state._unload_unlocked()
-                        reg = chat_mod._spawn_compare_worker("regular", prompt, k_slots, max_tok)
-                        pg = chat_mod._spawn_compare_worker("pregate", prompt, k_slots, max_tok)
+                        reg = chat_mod._spawn_compare_worker("regular", prompt, k_slots, max_tok, model_key=state.model_key)
+                        pg = chat_mod._spawn_compare_worker("pregate", prompt, k_slots, max_tok, model_key=state.model_key)
                         reg_toks = reg["token_ids"]
                         pg_toks = pg["token_ids"]
                         n_cmp = min(len(reg_toks), len(pg_toks))
@@ -1118,8 +1152,18 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         _emit("error", {"error": f"Engine not ready ({state.status})"})
                         return
                     try:
-                        prompt_text = chat_mod.format_chat_prompt(history, user_msg, raw_mode=raw_mode)
-                        enc = state.tokenizer(prompt_text, return_tensors="pt")
+                        prompt_text = chat_mod.format_chat_prompt(
+                            history,
+                            user_msg,
+                            raw_mode=raw_mode,
+                            tokenizer=state.tokenizer,
+                            model_key=state.model_key,
+                        )
+                        enc = state.tokenizer(
+                            prompt_text,
+                            add_special_tokens=(state.model_key != "instruct" or raw_mode),
+                            return_tensors="pt",
+                        )
                         input_ids = enc["input_ids"].to(state.device)
                         attention_mask = enc["attention_mask"].to(state.device)
                         prompt_len = input_ids.shape[1]
@@ -1135,7 +1179,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                             skip_special_tokens=True,
                             clean_up_tokenization_spaces=False,
                         )
-                        detailed = chat_mod.wants_detailed_reply(user_msg)
+                        detailed = True if state.model_key == "instruct" else chat_mod.wants_detailed_reply(user_msg)
                         effective_max = max_tok if detailed else min(max_tok, 96)
                         stop_crit = (
                             StoppingCriteriaList(
@@ -1144,7 +1188,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                                         state.tokenizer,
                                         prompt_len,
                                         chat_mod.STOP_MARKERS,
-                                        stop_on_blank_line=(not detailed),
+                                        stop_on_blank_line=(not detailed and state.model_key != "instruct"),
                                     )
                                 ]
                             )
@@ -1156,8 +1200,8 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                             "attention_mask": attention_mask,
                             "max_new_tokens": effective_max,
                             "pad_token_id": state.tokenizer.eos_token_id,
-                            "repetition_penalty": 1.08,
-                            "no_repeat_ngram_size": 6,
+                            "repetition_penalty": 1.05 if state.model_key == "instruct" else 1.08,
+                            "no_repeat_ngram_size": 0 if state.model_key == "instruct" else 6,
                             "streamer": streamer,
                             "stopping_criteria": stop_crit,
                         }
@@ -1181,7 +1225,11 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
 
                         pending = ""
                         stop_hit = False
-                        active_markers = list(chat_mod.STOP_MARKERS) + ([] if (raw_mode or detailed) else ["\n\n"])
+                        active_markers = (
+                            []
+                            if raw_mode
+                            else (["<|user|>", "<|system|>"] if state.model_key == "instruct" else list(chat_mod.STOP_MARKERS) + ([] if detailed else ["\n\n"]))
+                        )
                         for chunk in streamer:
                             if not chunk or stop_hit:
                                 continue
@@ -1208,7 +1256,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         out_ids = out_holder["out"]
                         gen_toks = int(out_ids.shape[1] - prompt_len)
                         full_reply = state.tokenizer.decode(out_ids[0, prompt_len:], skip_special_tokens=True)
-                        if not raw_mode:
+                        if not raw_mode and state.model_key != "instruct":
                             for marker in chat_mod.STOP_MARKERS:
                                 if marker in full_reply:
                                     full_reply = full_reply.split(marker, 1)[0]
@@ -1240,17 +1288,18 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Local Web UI")
+    parser.add_argument("--model", type=str, default="auto", choices=["auto", "base", "instruct"], help="Model variant")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=7860, help="Bind port")
     parser.add_argument("--k", type=int, default=16, help="Initial hot VRAM cache slots/layer")
     args = parser.parse_args()
 
-    state = EngineState(initial_k=args.k)
-    loader_thread = threading.Thread(target=state.load, args=(args.k,), daemon=True)
+    state = EngineState(initial_k=args.k, initial_model=args.model)
+    loader_thread = threading.Thread(target=state.load, args=(args.k, state.model_key), daemon=True)
     loader_thread.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    print(f"PreGate Studio UI running at http://{args.host}:{args.port} (loading K={args.k} in background...)")
+    print(f"PreGate Studio UI running at http://{args.host}:{args.port} (loading {state.model_key}, K={args.k} in background...)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

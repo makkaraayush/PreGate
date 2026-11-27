@@ -11,6 +11,7 @@ Outputs:
 
 from __future__ import annotations
 
+import argparse
 import gc
 import os
 import time
@@ -511,6 +512,15 @@ def inspect_layer_hierarchy(model: AutoModelForCausalLM) -> None:
 
 
 def main() -> None:
+    global MODEL_ID, OUTPUT_PATH
+    parser = argparse.ArgumentParser(description="PreGate Stage 1 Inspection & Routing Trace Harvest")
+    parser.add_argument("--model", type=str, default="base", choices=["base", "instruct"], help="Model variant to harvest")
+    args = parser.parse_args()
+    if args.model == "instruct":
+        MODEL_ID = "allenai/OLMoE-1B-7B-0924-Instruct"
+        OUTPUT_PATH = os.path.join(REPO_ROOT, "checkpoints", "instruct", "scout_dataset.pt")
+        os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
+
     print(f"PyTorch: {torch.__version__} | CUDA available: {torch.cuda.is_available()}")
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
