@@ -1,0 +1,19 @@
+# Virtual environments and Python caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Large model artifacts, harvested traces, and local checkpoints
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.ckpt
+
+# Logs and scratch outputs
+*.log
+.DS_Store
+Thumbs.db

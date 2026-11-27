@@ -1,0 +1,1256 @@
+"""
+Stage 3: PreGate Asynchronous Dual-Stream MoE Offloading & Prefetching Engine.
+
+Implements the complete Triple-AI runtime around allenai/OLMoE-1B-7B-0924 on RTX 5080:
+  - AI #1 (Main Brain): Layers 0-3 + attention/norms/routers resident in VRAM;
+    Layers 4-15 expert weights (64 experts/layer) stored in page-locked pinned DDR5 RAM.
+  - AI #2 (ScoutNet): Layer 3 forward hook (~0.08 ms) predicts Top-16 experts for
+    Layers 4-15 and launches async non_blocking=True H2D DMA copies on prefetch_stream.
+  - AI #3 (DriftGuard): Layer 11 micro-refiner (~0.025 ms) checks cos_sim(h_3, h_11);
+    when semantic drift occurs, it patches Layers 13-15 prefetch queues 2 layers early.
+
+Outputs / Caches:
+  - drift_guard.pt  : Trained Layer 11 micro-refiner checkpoint + drift threshold
+  - baseline_refs.pt: Unmodified OLMoE baseline VRAM & 5-prompt greedy reference outputs
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import OrderedDict
+from dataclasses import dataclass, field
+import gc
+import json
+import os
+import subprocess
+import sys
+import time
+from typing import Any
+
+from accelerate import init_empty_weights
+from safetensors import safe_open
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers.models.olmoe.modeling_olmoe import OlmoeRotaryEmbedding
+from transformers.utils import cached_file
+
+
+MODEL_ID = "allenai/OLMoE-1B-7B-0924"
+SCOUT_CKPT_PATH = "scout_net.pt"
+DATASET_PATH = "scout_dataset.pt"
+DRIFT_CKPT_PATH = "drift_guard.pt"
+BASELINE_REF_PATH = "baseline_refs.pt"
+
+RESIDENT_LAYERS = [0, 1, 2, 3]
+OFFLOADED_LAYERS = list(range(4, 16))  # Layers 4..15 (12 layers)
+DRIFT_TARGET_LAYERS = [13, 14, 15]     # Last 3 layers refined at Layer 11
+NUM_EXPERTS = 64
+TOP_K_ACTIVE = 8
+CACHE_SLOTS_PER_LAYER = 16
+PREFETCH_MAX_K = 8
+PREFETCH_PROB_THRESH = 0.45
+MAX_NEW_TOKENS = 64
+
+TEST_PROMPTS = [
+    "Explain in clear engineering terms why page-locked pinned host memory enables asynchronous PCIe DMA transfers to a GPU:",
+    "Write a Python function using binary search to find the lower bound index in a sorted list, then analyze its time complexity:\n```python\n",
+    "Let A be a real symmetric matrix. Prove carefully that eigenvectors corresponding to distinct eigenvalues of A are orthogonal:\nProof:",
+    "Through the cracked porthole of the orbital observatory, the station engineer noticed a faint amber beacon blinking across the dark lunar mare,",
+    "Compare Mixture-of-Experts (MoE) Transformer inference against dense models in terms of arithmetic intensity, memory bandwidth, and KV cache sizing:",
+]
+
+
+# ==============================================================================
+# AI #2 (ScoutNet) & AI #3 (DriftGuard) Model Definitions
+# ==============================================================================
+
+class ScoutNet(nn.Module):
+    """Layer 3 lookahead MLP predicting expert log-odds for Layers 4..15."""
+
+    def __init__(
+        self,
+        input_dim: int = 2048,
+        hidden_dim: int = 512,
+        num_layers: int = 12,
+        num_experts: int = 64,
+        dropout: float = 0.15,
+    ) -> None:
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.num_layers = num_layers
+        self.num_experts = num_experts
+        self.net = nn.Sequential(
+            nn.LayerNorm(input_dim),
+            nn.Linear(input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, num_layers * num_experts),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x).view(-1, self.num_layers, self.num_experts)
+
+
+class DriftGuard(nn.Module):
+    """
+    AI #3: Micro-refiner attached at Layer 11 predicting Layers 13..15 expert activity
+    whenever hidden-state cosine similarity cos_sim(h_3, h_11) signals representation drift.
+    """
+
+    def __init__(
+        self,
+        input_dim: int = 2048,
+        hidden_dim: int = 256,
+        num_layers: int = 3,
+        num_experts: int = 64,
+        dropout: float = 0.10,
+    ) -> None:
+        super().__init__()
+        self.num_layers = num_layers
+        self.num_experts = num_experts
+        self.net = nn.Sequential(
+            nn.LayerNorm(input_dim),
+            nn.Linear(input_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, num_layers * num_experts),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x).view(-1, self.num_layers, self.num_experts)
+
+
+# ==============================================================================
+# Pinned DDR5 Host Warehouse & VRAM Hot-Cache Manager
+# ==============================================================================
+
+class PinnedExpertPool:
+    """
+    Stores all 64 experts of Layers 4..15 in page-locked (pinned) DDR5 RAM as a
+    unified packed tensor [64, 3072, 2048] bfloat16 (12.00 MiB/expert):
+      - rows [0:2048]    -> gate_up_proj [2048, 2048] (8.00 MiB)
+      - rows [2048:3072] -> down_proj.view(1024, 2048) (4.00 MiB)
+    Packing both matrices into one contiguous slice halves WDDM cudaMemcpyAsync launches
+    and transfers 12.00 MiB per expert in a single DMA burst.
+    """
+
+    def __init__(self) -> None:
+        self.packed: dict[int, torch.Tensor] = {}
+        self.total_bytes: int = 0
+
+    def register_packed_layer(self, layer_idx: int, packed_pinned: torch.Tensor) -> None:
+        assert packed_pinned.is_pinned() and packed_pinned[0].is_contiguous()
+        self.packed[layer_idx] = packed_pinned
+        self.total_bytes += packed_pinned.numel() * packed_pinned.element_size()
+
+    def get_expert_tensor(self, layer_idx: int, expert_id: int) -> torch.Tensor:
+        return self.packed[layer_idx][expert_id]
+
+
+class LayerSlotCache:
+    """
+    Fixed-capacity GPU expert cache for a single offloaded layer with O(1) lookup
+    and LRU eviction. Pre-allocates a single contiguous [K, 3072, 2048] VRAM buffer
+    so each expert loads in one non_blocking=True DMA copy without cudaMalloc fragmentation.
+    """
+
+    def __init__(
+        self,
+        layer_idx: int,
+        capacity: int,
+        hidden_dim: int,
+        intermediate_dim: int,
+        device: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
+        self.layer_idx = layer_idx
+        self.capacity = capacity
+        self.hidden_dim = hidden_dim
+        self.intermediate_dim = intermediate_dim
+        # 2*intermediate_dim + intermediate_dim rows = 3 * intermediate_dim = 3072
+        self.packed_rows = 3 * intermediate_dim
+        self.slot_buf = torch.empty((capacity, self.packed_rows, hidden_dim), device=device, dtype=dtype)
+
+        # Maps expert_id -> vram_slot_idx in insertion/recency order (oldest first for LRU)
+        self.expert_to_slot: OrderedDict[int, int] = OrderedDict()
+        self.free_slots: list[int] = list(range(capacity - 1, -1, -1))
+
+    @property
+    def buffer_bytes(self) -> int:
+        return self.slot_buf.numel() * self.slot_buf.element_size()
+
+    def get_slot_weights(self, slot: int) -> tuple[torch.Tensor, torch.Tensor]:
+        view = self.slot_buf[slot]
+        gate_up_w = view[: 2 * self.intermediate_dim, :]
+        down_w = view[2 * self.intermediate_dim :, :].view(self.hidden_dim, self.intermediate_dim)
+        return gate_up_w, down_w
+
+    def contains(self, expert_id: int) -> bool:
+        return expert_id in self.expert_to_slot
+
+    def get_slot(self, expert_id: int) -> int:
+        self.expert_to_slot.move_to_end(expert_id)
+        return self.expert_to_slot[expert_id]
+
+    def _allocate_or_evict_slot(self, expert_id: int, protected: set[int] | None = None) -> int:
+        if expert_id in self.expert_to_slot:
+            self.expert_to_slot.move_to_end(expert_id)
+            return self.expert_to_slot[expert_id]
+
+        if self.free_slots:
+            slot = self.free_slots.pop()
+            self.expert_to_slot[expert_id] = slot
+            return slot
+
+        protected_set = protected or set()
+        evict_id: int | None = None
+        for candidate_id in self.expert_to_slot:
+            if candidate_id not in protected_set:
+                evict_id = candidate_id
+                break
+        if evict_id is None:
+            evict_id = next(iter(self.expert_to_slot))
+
+        slot = self.expert_to_slot.pop(evict_id)
+        self.expert_to_slot[expert_id] = slot
+        return slot
+
+    def ensure_expert(
+        self,
+        expert_id: int,
+        pinned_pool: PinnedExpertPool,
+        stream: torch.cuda.Stream,
+        protected: set[int] | None = None,
+    ) -> tuple[int, bool]:
+        if expert_id in self.expert_to_slot:
+            self.expert_to_slot.move_to_end(expert_id)
+            return self.expert_to_slot[expert_id], True
+
+        slot = self._allocate_or_evict_slot(expert_id, protected=protected)
+        src = pinned_pool.get_expert_tensor(self.layer_idx, expert_id)
+        with torch.cuda.stream(stream):
+            self.slot_buf[slot].copy_(src, non_blocking=True)
+        return slot, False
+
+    def ensure_expert_belady(
+        self,
+        expert_id: int,
+        future_experts: list[int],
+        pinned_pool: PinnedExpertPool,
+        stream: torch.cuda.Stream,
+    ) -> int:
+        if expert_id in self.expert_to_slot:
+            self.expert_to_slot.move_to_end(expert_id)
+            return self.expert_to_slot[expert_id]
+
+        if self.free_slots:
+            slot = self.free_slots.pop()
+            self.expert_to_slot[expert_id] = slot
+        else:
+            next_use = {}
+            for pos, future_eid in enumerate(future_experts):
+                if future_eid not in next_use:
+                    next_use[future_eid] = pos
+            evict_id = max(
+                self.expert_to_slot.keys(),
+                key=lambda cid: next_use.get(cid, float("inf")),
+            )
+            slot = self.expert_to_slot.pop(evict_id)
+            self.expert_to_slot[expert_id] = slot
+
+        src = pinned_pool.get_expert_tensor(self.layer_idx, expert_id)
+        with torch.cuda.stream(stream):
+            self.slot_buf[slot].copy_(src, non_blocking=True)
+        return slot
+
+
+class VRAMExpertCache:
+    """Manages per-layer LayerSlotCache instances across Layers 4..15."""
+
+    def __init__(
+        self,
+        layers: list[int],
+        capacity: int = CACHE_SLOTS_PER_LAYER,
+        hidden_dim: int = 2048,
+        intermediate_dim: int = 1024,
+        device: torch.device | None = None,
+    ) -> None:
+        dev = device or torch.device("cuda")
+        self.capacity = capacity
+        self.caches: dict[int, LayerSlotCache] = {
+            layer_idx: LayerSlotCache(layer_idx, capacity, hidden_dim, intermediate_dim, dev)
+            for layer_idx in layers
+        }
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(c.buffer_bytes for c in self.caches.values())
+
+    def prefetch_layer(
+        self,
+        layer_idx: int,
+        expert_ids: list[int],
+        pinned_pool: PinnedExpertPool,
+        stream: torch.cuda.Stream,
+    ) -> int:
+        cache = self.caches[layer_idx]
+        target_ids = expert_ids[: self.capacity]
+        protected = set(target_ids)
+
+        misses: list[int] = []
+        for eid in target_ids:
+            if cache.contains(eid):
+                cache.get_slot(eid)
+            else:
+                misses.append(eid)
+
+        for eid in misses:
+            slot = cache._allocate_or_evict_slot(eid, protected=protected)
+            src = pinned_pool.get_expert_tensor(layer_idx, eid)
+            with torch.cuda.stream(stream):
+                cache.slot_buf[slot].copy_(src, non_blocking=True)
+
+        return len(misses)
+
+
+# ==============================================================================
+# Runtime Telemetry & Dual-Stream Coordinator
+# ==============================================================================
+
+@dataclass
+class RuntimeTelemetry:
+    """Tracks cache hits/misses, DriftGuard triggers, and CUDA Event PCIe overlap timings."""
+
+    total_expert_lookups: int = 0
+    total_expert_hits: int = 0
+    decode_expert_lookups: int = 0
+    decode_expert_hits: int = 0
+    prefill_expert_lookups: int = 0
+    prefill_expert_hits: int = 0
+
+    scout_invocations: int = 0
+    drift_checks: int = 0
+    drift_triggers: int = 0
+    prefetched_experts_copied: int = 0
+    demand_miss_copies: int = 0
+    drift_patch_copies: int = 0
+    per_layer_decode_hits: dict[int, int] = field(default_factory=lambda: {l: 0 for l in OFFLOADED_LAYERS})
+    per_layer_decode_lookups: dict[int, int] = field(default_factory=lambda: {l: 0 for l in OFFLOADED_LAYERS})
+
+    # CUDA event pairs collected lazily during generation and resolved on sync
+    dma_windows: list[tuple[torch.cuda.Event, torch.cuda.Event]] = field(default_factory=list)
+    wait_windows: list[tuple[torch.cuda.Event, torch.cuda.Event]] = field(default_factory=list)
+    miss_dma_windows: list[tuple[torch.cuda.Event, torch.cuda.Event]] = field(default_factory=list)
+    scout_windows: list[tuple[torch.cuda.Event, torch.cuda.Event]] = field(default_factory=list)
+    drift_windows: list[tuple[torch.cuda.Event, torch.cuda.Event]] = field(default_factory=list)
+
+    total_dma_ms: float = 0.0
+    total_exposed_wait_ms: float = 0.0
+    total_exposed_miss_dma_ms: float = 0.0
+    total_scout_ms: float = 0.0
+    total_drift_ms: float = 0.0
+
+    def finalize_cuda_timings(self) -> None:
+        torch.cuda.synchronize()
+        for s_evt, e_evt in self.dma_windows:
+            self.total_dma_ms += s_evt.elapsed_time(e_evt)
+        for s_evt, e_evt in self.wait_windows:
+            self.total_exposed_wait_ms += s_evt.elapsed_time(e_evt)
+        for s_evt, e_evt in self.miss_dma_windows:
+            self.total_exposed_miss_dma_ms += s_evt.elapsed_time(e_evt)
+        for s_evt, e_evt in self.scout_windows:
+            self.total_scout_ms += s_evt.elapsed_time(e_evt)
+        for s_evt, e_evt in self.drift_windows:
+            self.total_drift_ms += s_evt.elapsed_time(e_evt)
+        self.dma_windows.clear()
+        self.wait_windows.clear()
+        self.miss_dma_windows.clear()
+        self.scout_windows.clear()
+        self.drift_windows.clear()
+
+
+class PreGateCoordinator:
+    """
+    Coordinates Layer 3 ScoutNet lookahead, dedicated CUDA prefetch_stream DMA,
+    per-layer CUDA Event synchronization, and Layer 11 DriftGuard late-layer patching.
+    """
+
+    def __init__(
+        self,
+        scout_net: ScoutNet,
+        drift_guard: DriftGuard,
+        drift_threshold: float,
+        vram_cache: VRAMExpertCache,
+        pinned_pool: PinnedExpertPool,
+        device: torch.device,
+        cache_slots: int = CACHE_SLOTS_PER_LAYER,
+        enable_scout: bool = True,
+        enable_drift_guard: bool = True,
+        stateless_naive: bool = False,
+    ) -> None:
+        self.scout_net = scout_net.eval()
+        self.drift_guard = drift_guard.eval()
+        self.drift_threshold = drift_threshold
+        self.vram_cache = vram_cache
+        self.pinned_pool = pinned_pool
+        self.device = device
+        self.cache_slots = cache_slots
+        self.enable_scout = enable_scout
+        self.enable_drift_guard = enable_drift_guard
+        self.stateless_naive = stateless_naive
+
+        # Dedicated hardware DMA stream running concurrently with default compute stream
+        self.prefetch_stream = torch.cuda.Stream(device=device)
+        self.layer_events: dict[int, torch.cuda.Event] = {
+            layer_idx: torch.cuda.Event(enable_timing=False) for layer_idx in OFFLOADED_LAYERS
+        }
+        self.h3_ready_event = torch.cuda.Event(enable_timing=False)
+        self.h11_ready_event = torch.cuda.Event(enable_timing=False)
+
+        # Transient per-forward-pass state linking Layer 3 -> Layer 11
+        self.current_h3: torch.Tensor | None = None
+        self.current_scout_logits: torch.Tensor | None = None
+        self.telemetry = RuntimeTelemetry()
+
+    def on_layer3_output(self, hidden_states: torch.Tensor) -> None:
+        """Hook on Layer 3 output: run ScoutNet and launch async prefetch for Layers 4..15."""
+        if not self.enable_scout:
+            return
+        compute_stream = torch.cuda.current_stream(self.device)
+        h3 = hidden_states.detach().reshape(-1, hidden_states.shape[-1])  # [T, 2048]
+        self.current_h3 = h3
+
+        s_evt = torch.cuda.Event(enable_timing=True)
+        e_evt = torch.cuda.Event(enable_timing=True)
+        s_evt.record(compute_stream)
+
+        with torch.inference_mode():
+            scout_logits = self.scout_net(h3.float())  # [T, 12, 64]
+            self.current_scout_logits = scout_logits
+
+            probs = torch.sigmoid(scout_logits[0]) if scout_logits.shape[0] == 1 else torch.sigmoid(scout_logits).max(dim=0).values
+            max_k = min(self.cache_slots, PREFETCH_MAX_K)
+            top_vals, top_idx = torch.topk(probs, k=max_k, dim=-1)  # [12, max_k]
+
+        e_evt.record(compute_stream)
+        self.telemetry.scout_windows.append((s_evt, e_evt))
+        self.telemetry.scout_invocations += 1
+
+        # Wait for h3 / ScoutNet on compute stream before reading indices on CPU
+        vals_cpu = top_vals.cpu().tolist()
+        idx_cpu = top_idx.cpu().tolist()
+
+        # Enqueue confidence-gated async H2D transfers on prefetch_stream ordered Layer 4 -> Layer 15
+        self.h3_ready_event.record(compute_stream)
+        self.prefetch_stream.wait_event(self.h3_ready_event)
+
+        dma_start = torch.cuda.Event(enable_timing=True)
+        dma_end = torch.cuda.Event(enable_timing=True)
+        dma_start.record(self.prefetch_stream)
+
+        for offset, layer_idx in enumerate(OFFLOADED_LAYERS):
+            chosen = [eid for prob, eid in zip(vals_cpu[offset], idx_cpu[offset]) if prob >= PREFETCH_PROB_THRESH]
+            if chosen:
+                copied = self.vram_cache.prefetch_layer(
+                    layer_idx, chosen, self.pinned_pool, self.prefetch_stream
+                )
+                self.telemetry.prefetched_experts_copied += copied
+            self.layer_events[layer_idx].record(self.prefetch_stream)
+
+        dma_end.record(self.prefetch_stream)
+        self.telemetry.dma_windows.append((dma_start, dma_end))
+
+    def on_layer11_output(self, hidden_states: torch.Tensor) -> None:
+        """
+        Hook on Layer 11 output (AI #3 DriftGuard):
+        Measures cosine drift between h_3 and h_11. When representation drift drops
+        below drift_threshold, runs DriftGuard and issues a confidence-gated priority
+        prefetch patch for Layers 13..15 two layers ahead of execution.
+        """
+        if not self.enable_drift_guard or self.current_h3 is None or self.current_scout_logits is None:
+            return
+
+        compute_stream = torch.cuda.current_stream(self.device)
+        h11 = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
+        self.telemetry.drift_checks += 1
+
+        d_start = torch.cuda.Event(enable_timing=True)
+        d_end = torch.cuda.Event(enable_timing=True)
+        d_start.record(compute_stream)
+
+        with torch.inference_mode():
+            cos_sim = F.cosine_similarity(self.current_h3.float(), h11.float(), dim=-1)
+            min_sim = float(cos_sim.min().item())
+            if min_sim >= self.drift_threshold:
+                d_end.record(compute_stream)
+                self.telemetry.drift_windows.append((d_start, d_end))
+                return
+
+            self.telemetry.drift_triggers += 1
+            dg_logits = self.drift_guard(h11.float())  # [T, 3, 64]
+            fused_logits = 0.80 * dg_logits + 0.20 * self.current_scout_logits[:, 9:12, :]
+            probs = torch.sigmoid(fused_logits[0]) if fused_logits.shape[0] == 1 else torch.sigmoid(fused_logits).max(dim=0).values
+            max_k = min(self.cache_slots, PREFETCH_MAX_K)
+            top_vals, top_idx = torch.topk(probs, k=max_k, dim=-1)  # [3, max_k]
+
+        d_end.record(compute_stream)
+        self.telemetry.drift_windows.append((d_start, d_end))
+
+        vals_cpu = top_vals.cpu().tolist()
+        idx_cpu = top_idx.cpu().tolist()
+        self.h11_ready_event.record(compute_stream)
+        self.prefetch_stream.wait_event(self.h11_ready_event)
+
+        dma_start = torch.cuda.Event(enable_timing=True)
+        dma_end = torch.cuda.Event(enable_timing=True)
+        dma_start.record(self.prefetch_stream)
+
+        for offset, layer_idx in enumerate(DRIFT_TARGET_LAYERS):
+            chosen = [eid for prob, eid in zip(vals_cpu[offset], idx_cpu[offset]) if prob >= PREFETCH_PROB_THRESH]
+            if chosen:
+                copied = self.vram_cache.prefetch_layer(
+                    layer_idx, chosen, self.pinned_pool, self.prefetch_stream
+                )
+                self.telemetry.drift_patch_copies += copied
+            self.layer_events[layer_idx].record(self.prefetch_stream)
+
+        dma_end.record(self.prefetch_stream)
+        self.telemetry.dma_windows.append((dma_start, dma_end))
+
+
+# ==============================================================================
+# Drop-in Offloaded OlmoeExperts Module
+# ==============================================================================
+
+class PreGateExpertsModule(nn.Module):
+    """
+    Drop-in replacement for OlmoeExperts on Layers 4..15.
+    Synchronizes only on its own layer_event, executes active experts out of the
+    VRAMExpertCache, and fetches any cache-miss experts synchronously from pinned DDR5.
+    """
+
+    def __init__(
+        self,
+        layer_idx: int,
+        num_experts: int,
+        act_fn: nn.Module,
+        coordinator: PreGateCoordinator,
+    ) -> None:
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.num_experts = num_experts
+        self.act_fn = act_fn
+        self.coordinator = coordinator
+
+    def _run_expert(
+        self,
+        current_state: torch.Tensor,
+        gate_up_w: torch.Tensor,
+        down_w: torch.Tensor,
+        weights: torch.Tensor,
+    ) -> torch.Tensor:
+        gate, up = F.linear(current_state, gate_up_w).chunk(2, dim=-1)
+        hidden = self.act_fn(gate) * up
+        out = F.linear(hidden, down_w)
+        return out * weights
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        compute_stream = torch.cuda.current_stream(hidden_states.device)
+        cache = self.coordinator.vram_cache.caches[self.layer_idx]
+        pinned_pool = self.coordinator.pinned_pool
+        tel = self.coordinator.telemetry
+
+        # Wait only for THIS layer's async DMA event if Scout prefetch is enabled
+        if self.coordinator.enable_scout:
+            w_start = torch.cuda.Event(enable_timing=True)
+            w_end = torch.cuda.Event(enable_timing=True)
+            w_start.record(compute_stream)
+            compute_stream.wait_event(self.coordinator.layer_events[self.layer_idx])
+            w_end.record(compute_stream)
+            tel.wait_windows.append((w_start, w_end))
+
+        # Naive synchronous baseline clears hot slots every layer call -> 0% cache retention
+        if self.coordinator.stateless_naive:
+            cache.expert_to_slot.clear()
+            cache.free_slots = list(range(cache.capacity - 1, -1, -1))
+
+        num_tokens = hidden_states.shape[0]
+        final_hidden_states = torch.zeros_like(hidden_states)
+
+        # Fast & exact decode path (num_tokens == 1, 8 distinct experts <= cache slots)
+        if num_tokens == 1:
+            idx_list = top_k_index[0].tolist()
+            # Sort ascending by expert_id to match stock OlmoeExperts summation order
+            sorted_pairs = sorted((eid, pos) for pos, eid in enumerate(idx_list))
+            protected = {eid for eid, _ in sorted_pairs}
+
+            # Touch cache hits first so LRU never evicts an active expert while loading misses
+            miss_pairs: list[tuple[int, int]] = []
+            for eid, pos in sorted_pairs:
+                tel.total_expert_lookups += 1
+                tel.decode_expert_lookups += 1
+                tel.per_layer_decode_lookups[self.layer_idx] += 1
+                if cache.contains(eid):
+                    cache.get_slot(eid)
+                    tel.total_expert_hits += 1
+                    tel.decode_expert_hits += 1
+                    tel.per_layer_decode_hits[self.layer_idx] += 1
+                else:
+                    miss_pairs.append((eid, pos))
+                    tel.demand_miss_copies += 1
+
+            if miss_pairs:
+                m_start = torch.cuda.Event(enable_timing=True)
+                m_end = torch.cuda.Event(enable_timing=True)
+                m_start.record(compute_stream)
+                for eid, _ in miss_pairs:
+                    cache.ensure_expert(eid, pinned_pool, compute_stream, protected=protected)
+                m_end.record(compute_stream)
+                tel.miss_dma_windows.append((m_start, m_end))
+
+            zero_idx = torch.zeros(1, device=hidden_states.device, dtype=torch.long)
+            current_state = hidden_states[zero_idx]
+            for eid, pos in sorted_pairs:
+                slot = cache.get_slot(eid)
+                w_gu, w_dn = cache.get_slot_weights(slot)
+                out = self._run_expert(
+                    current_state,
+                    w_gu,
+                    w_dn,
+                    top_k_weights[zero_idx, pos, None],
+                )
+                final_hidden_states.index_add_(0, zero_idx, out.to(final_hidden_states.dtype))
+            return final_hidden_states
+
+        # Prefill path (num_tokens > 1): up to 64 experts may be hit
+        with torch.no_grad():
+            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
+            expert_hit_list = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero().reshape(-1).tolist()
+
+        expert_hit_list = [eid for eid in expert_hit_list if eid != self.num_experts]
+        initial_hits = sum(1 for eid in expert_hit_list if cache.contains(eid))
+        initial_misses = len(expert_hit_list) - initial_hits
+
+        tel.total_expert_lookups += len(expert_hit_list)
+        tel.prefill_expert_lookups += len(expert_hit_list)
+        tel.total_expert_hits += initial_hits
+        tel.prefill_expert_hits += initial_hits
+        tel.demand_miss_copies += initial_misses
+
+        if len(expert_hit_list) <= cache.capacity:
+            protected = set(expert_hit_list)
+            for eid in expert_hit_list:
+                if cache.contains(eid):
+                    cache.get_slot(eid)
+            prefill_misses = [eid for eid in expert_hit_list if not cache.contains(eid)]
+            if prefill_misses:
+                m_start = torch.cuda.Event(enable_timing=True)
+                m_end = torch.cuda.Event(enable_timing=True)
+                m_start.record(compute_stream)
+                for eid in prefill_misses:
+                    cache.ensure_expert(eid, pinned_pool, compute_stream, protected=protected)
+                m_end.record(compute_stream)
+                tel.miss_dma_windows.append((m_start, m_end))
+            for eid in expert_hit_list:
+                slot = cache.get_slot(eid)
+                w_gu, w_dn = cache.get_slot_weights(slot)
+                top_k_pos, token_idx = torch.where(expert_mask[eid])
+                out = self._run_expert(
+                    hidden_states[token_idx],
+                    w_gu,
+                    w_dn,
+                    top_k_weights[token_idx, top_k_pos, None],
+                )
+                final_hidden_states.index_add_(0, token_idx, out.to(final_hidden_states.dtype))
+        else:
+            # Execute in EXACT ascending 0..63 order using Belady's MIN eviction
+            for pos, eid in enumerate(expert_hit_list):
+                if not cache.contains(eid):
+                    m_start = torch.cuda.Event(enable_timing=True)
+                    m_end = torch.cuda.Event(enable_timing=True)
+                    m_start.record(compute_stream)
+                    slot = cache.ensure_expert_belady(
+                        eid, expert_hit_list[pos + 1 :], pinned_pool, compute_stream
+                    )
+                    m_end.record(compute_stream)
+                    tel.miss_dma_windows.append((m_start, m_end))
+                else:
+                    slot = cache.get_slot(eid)
+                w_gu, w_dn = cache.get_slot_weights(slot)
+                top_k_pos, token_idx = torch.where(expert_mask[eid])
+                out = self._run_expert(
+                    hidden_states[token_idx],
+                    w_gu,
+                    w_dn,
+                    top_k_weights[token_idx, top_k_pos, None],
+                )
+                final_hidden_states.index_add_(0, token_idx, out.to(final_hidden_states.dtype))
+
+        return final_hidden_states
+
+
+# ==============================================================================
+# Baseline Reference & DriftGuard Calibration
+# ==============================================================================
+
+def build_or_load_baseline_and_drift_guard(
+    tokenizer: AutoTokenizer,
+    force_recalibrate: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Phase 0: When cached files do not exist yet, run unmodified OLMoE once to:
+      1) Record baseline peak VRAM and exact greedy tokens on the 5 test prompts.
+      2) Harvest real (h_3, h_11, Y_13_15) traces and train DriftGuard (~2s on RTX 5080).
+    Then completely unload the baseline model so Phase 1 starts with clean 0 MB VRAM.
+    """
+    if (
+        not force_recalibrate
+        and os.path.exists(DRIFT_CKPT_PATH)
+        and os.path.exists(BASELINE_REF_PATH)
+    ):
+        baseline_refs = torch.load(BASELINE_REF_PATH, map_location="cpu", weights_only=True)
+        drift_ckpt = torch.load(DRIFT_CKPT_PATH, map_location="cpu", weights_only=True)
+        return baseline_refs, drift_ckpt
+
+    print("=" * 72)
+    print("PHASE 0: UNMODIFIED BASELINE REFERENCE & DRIFTGUARD CALIBRATION")
+    print("=" * 72)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    t0 = time.perf_counter()
+    base_model = AutoModelForCausalLM.from_pretrained(
+        MODEL_ID,
+        dtype=torch.bfloat16,
+        device_map="auto",
+    )
+    base_model.eval()
+    print(f"Loaded unmodified OLMoE baseline in {time.perf_counter() - t0:.2f}s.")
+
+    # 1. Generate baseline greedy tokens on 5 test prompts
+    embed_dev = base_model.model.embed_tokens.weight.device
+    baseline_outputs: list[dict[str, Any]] = []
+    t_gen0 = time.perf_counter()
+    with torch.inference_mode():
+        for prompt in TEST_PROMPTS:
+            enc = tokenizer(prompt, return_tensors="pt")
+            input_ids = enc["input_ids"].to(embed_dev)
+            attn_mask = enc["attention_mask"].to(embed_dev)
+            gen = base_model.generate(
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+            new_tokens = gen[0, input_ids.shape[1] :].cpu()
+            baseline_outputs.append({
+                "prompt": prompt,
+                "new_tokens": new_tokens,
+                "text": tokenizer.decode(new_tokens, skip_special_tokens=True),
+            })
+    base_gen_time = time.perf_counter() - t_gen0
+    base_peak_alloc_bytes = int(torch.cuda.max_memory_allocated())
+    base_peak_res_bytes = int(torch.cuda.max_memory_reserved())
+    print(
+        f"Baseline 5-prompt generation ({base_gen_time:.2f}s) | "
+        f"Peak VRAM alloc: {base_peak_alloc_bytes/(1024**2):.2f} MB | "
+        f"Peak VRAM reserved: {base_peak_res_bytes/(1024**2):.2f} MB"
+    )
+
+    baseline_refs = {
+        "peak_allocated_bytes": base_peak_alloc_bytes,
+        "peak_reserved_bytes": base_peak_res_bytes,
+        "gen_elapsed_sec": base_gen_time,
+        "outputs": baseline_outputs,
+    }
+    torch.save(baseline_refs, BASELINE_REF_PATH)
+
+    # 2. Harvest real Layer 11 states + Layer 13..15 router targets for DriftGuard
+    from datasets import load_dataset
+
+    harvest_texts = list(TEST_PROMPTS)
+    try:
+        ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
+        buf: list[str] = []
+        for row in ds:
+            line = row["text"].strip()
+            if not line or (line.startswith("=") and line.endswith("=")):
+                continue
+            buf.append(line)
+            if len(" ".join(buf).split()) >= 180:
+                harvest_texts.append(" ".join(buf))
+                buf = []
+                if len(harvest_texts) >= 45:
+                    break
+    except Exception:
+        pass
+
+    cap: dict[str, Any] = {"h3": None, "h11": None, "gates": {}}
+    handles = []
+
+    def cap_h3(_mod, _inp, out):
+        t = out[0] if isinstance(out, tuple) else out
+        cap["h3"] = t.detach().reshape(-1, t.shape[-1]).cpu()
+
+    def cap_h11(_mod, _inp, out):
+        t = out[0] if isinstance(out, tuple) else out
+        cap["h11"] = t.detach().reshape(-1, t.shape[-1]).cpu()
+
+    def cap_gate(l_idx: int):
+        def _hook(_mod, _inp, out):
+            idx = out[2].detach().cpu() if (isinstance(out, tuple) and len(out) >= 3) else out.detach().cpu()
+            cap["gates"][l_idx] = idx.reshape(-1, TOP_K_ACTIVE)
+        return _hook
+
+    handles.append(base_model.model.layers[3].register_forward_hook(cap_h3))
+    handles.append(base_model.model.layers[11].register_forward_hook(cap_h11))
+    for l_idx in DRIFT_TARGET_LAYERS:
+        handles.append(base_model.model.layers[l_idx].mlp.gate.register_forward_hook(cap_gate(l_idx)))
+
+    h3_list, h11_list, y_list = [], [], []
+    with torch.inference_mode():
+        for txt in harvest_texts:
+            enc = tokenizer(txt, return_tensors="pt", truncation=True, max_length=256)
+            seq_len = int(enc["input_ids"].shape[1])
+            cap["h3"] = None
+            cap["h11"] = None
+            cap["gates"].clear()
+            _ = base_model(input_ids=enc["input_ids"].to(embed_dev), use_cache=False)
+
+            y_seq = torch.zeros((seq_len, len(DRIFT_TARGET_LAYERS), NUM_EXPERTS), dtype=torch.float32)
+            for out_i, l_idx in enumerate(DRIFT_TARGET_LAYERS):
+                y_seq[:, out_i, :].scatter_(-1, cap["gates"][l_idx].long(), 1.0)
+            h3_list.append(cap["h3"].to(torch.float16))
+            h11_list.append(cap["h11"].to(torch.float16))
+            y_list.append(y_seq)
+
+    for h in handles:
+        h.remove()
+
+    # Unload baseline model completely before training DriftGuard & loading PreGate
+    del base_model
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    H3 = torch.cat(h3_list, dim=0)
+    H11 = torch.cat(h11_list, dim=0)
+    Y13_15 = torch.cat(y_list, dim=0)
+
+    # Measure empirical cosine similarity between h_3 and h_11
+    cos_all = F.cosine_similarity(H3.float(), H11.float(), dim=-1)
+    # Trigger DriftGuard on tokens in the bottom 50% of cos_sim (higher semantic drift)
+    drift_threshold = float(torch.quantile(cos_all, 0.50).item())
+    print(
+        f"Harvested {H11.shape[0]} tokens for DriftGuard | "
+        f"cos_sim(h_3, h_11): mean={cos_all.mean():.4f}, p25={torch.quantile(cos_all, 0.25):.4f}, "
+        f"median={drift_threshold:.4f}, p75={torch.quantile(cos_all, 0.75):.4f}"
+    )
+
+    # Train DriftGuard (~2s on RTX 5080)
+    device = torch.device("cuda")
+    n_tot = H11.shape[0]
+    n_train = int(0.85 * n_tot)
+    X_tr = H11[:n_train].to(device=device, dtype=torch.float32)
+    Y_tr = Y13_15[:n_train].to(device=device, dtype=torch.float32)
+    X_va = H11[n_train:].to(device=device, dtype=torch.float32)
+    Y_va = Y13_15[n_train:].to(device=device, dtype=torch.float32)
+
+    # Evaluate ScoutNet baseline on Layers 13..15 on this same validation split
+    scout_ckpt = torch.load(SCOUT_CKPT_PATH, map_location="cpu", weights_only=True)
+    scout_net = ScoutNet(**{k: scout_ckpt["config"][k] for k in ("input_dim", "hidden_dim", "num_layers", "num_experts", "dropout")}).to(device)
+    scout_net.load_state_dict(scout_ckpt["model_state_dict"])
+    scout_net.eval()
+    with torch.inference_mode():
+        scout_va_13_15 = scout_net(H3[n_train:].to(device=device, dtype=torch.float32))[:, 9:12, :]
+        scout_r12 = (torch.gather(Y_va, -1, torch.topk(scout_va_13_15, 12, -1).indices).sum(-1) / 8.0).mean().item()
+        scout_r16 = (torch.gather(Y_va, -1, torch.topk(scout_va_13_15, 16, -1).indices).sum(-1) / 8.0).mean().item()
+
+    torch.manual_seed(42)
+    dg = DriftGuard().to(device)
+    opt = torch.optim.AdamW(dg.parameters(), lr=1e-3, weight_decay=1e-2)
+    crit = nn.BCEWithLogitsLoss()
+    t_dg = time.perf_counter()
+    for _ in range(30):
+        dg.train()
+        perm = torch.randperm(n_train, device=device)
+        for s in range(0, n_train, 256):
+            idx = perm[s : s + 256]
+            opt.zero_grad(set_to_none=True)
+            loss = crit(dg(X_tr[idx]), Y_tr[idx])
+            loss.backward()
+            opt.step()
+
+    dg.eval()
+    with torch.inference_mode():
+        dg_logits = dg(X_va)
+        fused_logits = 0.80 * dg_logits + 0.20 * scout_va_13_15
+        dg_r12 = (torch.gather(Y_va, -1, torch.topk(dg_logits, 12, -1).indices).sum(-1) / 8.0).mean().item()
+        dg_r16 = (torch.gather(Y_va, -1, torch.topk(dg_logits, 16, -1).indices).sum(-1) / 8.0).mean().item()
+        fused_r12 = (torch.gather(Y_va, -1, torch.topk(fused_logits, 12, -1).indices).sum(-1) / 8.0).mean().item()
+        fused_r16 = (torch.gather(Y_va, -1, torch.topk(fused_logits, 16, -1).indices).sum(-1) / 8.0).mean().item()
+
+    print(
+        f"Trained DriftGuard ({sum(p.numel() for p in dg.parameters()):,} params) in {time.perf_counter() - t_dg:.2f}s | "
+        f"L13-15 Recall@12: Scout={scout_r12*100:.2f}% -> DriftGuard={dg_r12*100:.2f}% (Fused={fused_r12*100:.2f}%) | "
+        f"Recall@16: Scout={scout_r16*100:.2f}% -> DriftGuard={dg_r16*100:.2f}% (Fused={fused_r16*100:.2f}%)"
+    )
+
+    drift_ckpt = {
+        "model_state_dict": {k: v.detach().cpu() for k, v in dg.state_dict().items()},
+        "drift_threshold": drift_threshold,
+        "metrics": {
+            "scout_l13_15_r12": scout_r12,
+            "drift_l13_15_r12": dg_r12,
+            "scout_l13_15_r16": scout_r16,
+            "drift_l13_15_r16": dg_r16,
+        },
+    }
+    torch.save(drift_ckpt, DRIFT_CKPT_PATH)
+
+    del scout_net, dg, X_tr, Y_tr, X_va, Y_va, H3, H11, Y13_15
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    return baseline_refs, drift_ckpt
+
+
+# ==============================================================================
+# Build PreGate Runtime Engine (VRAM < 6.5 GB)
+# ==============================================================================
+
+def build_pregate_engine(
+    drift_ckpt: dict[str, Any],
+    device: torch.device,
+    cache_slots: int = CACHE_SLOTS_PER_LAYER,
+    enable_scout: bool = True,
+    enable_drift_guard: bool = True,
+    stateless_naive: bool = False,
+    static_seed_experts: dict[int, list[int]] | None = None,
+) -> tuple[AutoModelForCausalLM, PreGateCoordinator, PinnedExpertPool, VRAMExpertCache, list[Any]]:
+    """
+    Zero-copy streaming loader for PreGate:
+      - Instantiates OLMoE skeleton on meta device (0 RAM / 0 VRAM)
+      - Allocates VRAMExpertCache (K slots/layer) and PinnedExpertPool (9.00 GiB) directly
+      - Streams safetensors shards straight into GPU (resident weights) and pinned DDR5
+        (Layers 4..15 experts), eliminating the 13.8 GB unpinned CPU staging copy.
+    """
+    print("\n" + "=" * 72)
+    print(f"PHASE 1: LOADING PREGATE RUNTIME (K={cache_slots}, scout={enable_scout}, drift={enable_drift_guard}, naive={stateless_naive})")
+    print("=" * 72)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+
+    t0 = time.perf_counter()
+    config = AutoConfig.from_pretrained(MODEL_ID)
+    # Match transformers' default experts implementation when not replaced
+    with init_empty_weights():
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    model.eval()
+
+    hidden_dim = config.hidden_size
+    inter_dim = config.intermediate_size
+
+    # 1. Pre-allocate VRAMExpertCache (12 layers x K slots)
+    vram_cache = VRAMExpertCache(
+        layers=OFFLOADED_LAYERS,
+        capacity=cache_slots,
+        hidden_dim=hidden_dim,
+        intermediate_dim=inter_dim,
+        device=device,
+    )
+
+    # 2. Load ScoutNet (AI #2) & DriftGuard (AI #3) onto GPU
+    scout_ckpt = torch.load(SCOUT_CKPT_PATH, map_location="cpu", weights_only=True)
+    sc_cfg = scout_ckpt["config"]
+    scout_net = ScoutNet(
+        input_dim=sc_cfg["input_dim"],
+        hidden_dim=sc_cfg["hidden_dim"],
+        num_layers=sc_cfg["num_layers"],
+        num_experts=sc_cfg["num_experts"],
+        dropout=sc_cfg["dropout"],
+    ).to(device)
+    scout_net.load_state_dict(scout_ckpt["model_state_dict"])
+    scout_net.eval()
+
+    drift_guard = DriftGuard().to(device)
+    drift_guard.load_state_dict(drift_ckpt["model_state_dict"])
+    drift_guard.eval()
+
+    pinned_pool = PinnedExpertPool()
+    coordinator = PreGateCoordinator(
+        scout_net=scout_net,
+        drift_guard=drift_guard,
+        drift_threshold=float(drift_ckpt["drift_threshold"]),
+        vram_cache=vram_cache,
+        pinned_pool=pinned_pool,
+        device=device,
+        cache_slots=cache_slots,
+        enable_scout=enable_scout,
+        enable_drift_guard=enable_drift_guard,
+        stateless_naive=stateless_naive,
+    )
+
+    # 3. Pre-allocate resident Layers 0..3 fused 3D expert tensors on GPU & Layers 4..15
+    # packed pinned host buffers (ONLY 9.00 GiB total CPU commit; no duplicate unpinned copy!)
+    for layer_idx in RESIDENT_LAYERS:
+        exp_mod = model.model.layers[layer_idx].mlp.experts
+        exp_mod.gate_up_proj = nn.Parameter(
+            torch.empty((NUM_EXPERTS, 2 * inter_dim, hidden_dim), device=device, dtype=torch.bfloat16),
+            requires_grad=False,
+        )
+        exp_mod.down_proj = nn.Parameter(
+            torch.empty((NUM_EXPERTS, hidden_dim, inter_dim), device=device, dtype=torch.bfloat16),
+            requires_grad=False,
+        )
+
+    for layer_idx in OFFLOADED_LAYERS:
+        layer = model.model.layers[layer_idx]
+        act_fn = layer.mlp.experts.act_fn
+        packed_pinned = torch.empty(
+            (NUM_EXPERTS, 3 * inter_dim, hidden_dim),
+            dtype=torch.bfloat16,
+            pin_memory=True,
+        )
+        pinned_pool.register_packed_layer(layer_idx, packed_pinned)
+        layer.mlp.experts = PreGateExpertsModule(
+            layer_idx=layer_idx,
+            num_experts=NUM_EXPERTS,
+            act_fn=act_fn,
+            coordinator=coordinator,
+        ).to(device)
+
+    # Materialize rotary_emb buffer directly on GPU (not stored in safetensors)
+    model.model.rotary_emb = OlmoeRotaryEmbedding(config=config).to(device)
+
+    # 4. Stream safetensors shards straight into GPU or PinnedExpertPool
+    index_path = cached_file(MODEL_ID, "model.safetensors.index.json")
+    with open(index_path, "r", encoding="utf-8") as f:
+        weight_map: dict[str, str] = json.load(f)["weight_map"]
+
+    shard_to_keys: dict[str, list[str]] = {}
+    for key, shard_name in weight_map.items():
+        shard_to_keys.setdefault(shard_name, []).append(key)
+
+    def _assign_module_param(full_name: str, tensor_gpu: torch.Tensor) -> None:
+        parts = full_name.split(".")
+        mod: Any = model
+        for p in parts[:-1]:
+            mod = mod[int(p)] if p.isdigit() else getattr(mod, p)
+        setattr(mod, parts[-1], nn.Parameter(tensor_gpu, requires_grad=False))
+
+    for shard_name in sorted(shard_to_keys.keys()):
+        shard_path = cached_file(MODEL_ID, shard_name)
+        with safe_open(shard_path, framework="pt", device="cpu") as sf:
+            for key in shard_to_keys[shard_name]:
+                t = sf.get_tensor(key)
+                if ".mlp.experts." in key:
+                    # Key format: model.layers.{L}.mlp.experts.{E}.{gate_proj|up_proj|down_proj}.weight
+                    parts = key.split(".")
+                    layer_idx = int(parts[2])
+                    eid = int(parts[5])
+                    proj_name = parts[6]
+
+                    if layer_idx in RESIDENT_LAYERS:
+                        exp_mod = model.model.layers[layer_idx].mlp.experts
+                        t_gpu = t.to(device=device, dtype=torch.bfloat16)
+                        if proj_name == "gate_proj":
+                            exp_mod.gate_up_proj.data[eid, :inter_dim, :].copy_(t_gpu)
+                        elif proj_name == "up_proj":
+                            exp_mod.gate_up_proj.data[eid, inter_dim:, :].copy_(t_gpu)
+                        elif proj_name == "down_proj":
+                            exp_mod.down_proj.data[eid].copy_(t_gpu)
+                    else:
+                        dst = pinned_pool.packed[layer_idx][eid]
+                        t_bf16 = t.to(dtype=torch.bfloat16)
+                        if proj_name == "gate_proj":
+                            dst[:inter_dim, :].copy_(t_bf16)
+                        elif proj_name == "up_proj":
+                            dst[inter_dim : 2 * inter_dim, :].copy_(t_bf16)
+                        elif proj_name == "down_proj":
+                            dst[2 * inter_dim :, :].copy_(t_bf16.contiguous().view(inter_dim, hidden_dim))
+                else:
+                    _assign_module_param(key, t.to(device=device, dtype=torch.bfloat16))
+
+    # Verify zero meta tensors remain on the model
+    for name, param in model.named_parameters():
+        assert param.device.type == "cuda", f"Unmaterialized parameter {name} on {param.device}"
+    for name, buf in model.named_buffers():
+        assert buf.device.type == "cuda", f"Unmaterialized buffer {name} on {buf.device}"
+
+    # Warm-fill cache slots with static popularity seeds (if provided) or initial experts 0..K-1
+    for layer_idx in OFFLOADED_LAYERS:
+        seed_ids = (
+            static_seed_experts[layer_idx][:cache_slots]
+            if static_seed_experts is not None
+            else list(range(cache_slots))
+        )
+        vram_cache.prefetch_layer(layer_idx, seed_ids, pinned_pool, coordinator.prefetch_stream)
+    torch.cuda.synchronize()
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # 5. Attach Layer 3 (ScoutNet) and Layer 11 (DriftGuard) hooks
+    hook_handles = [
+        model.model.layers[3].register_forward_hook(
+            lambda _m, _i, out: coordinator.on_layer3_output(out[0] if isinstance(out, tuple) else out)
+        ),
+        model.model.layers[11].register_forward_hook(
+            lambda _m, _i, out: coordinator.on_layer11_output(out[0] if isinstance(out, tuple) else out)
+        ),
+    ]
+
+    load_sec = time.perf_counter() - t0
+    alloc_mb = torch.cuda.memory_allocated() / (1024**2)
+    print(f"PreGate runtime ready in {load_sec:.2f}s")
+    print(
+        f"Pinned DDR5 Expert Pool : {pinned_pool.total_bytes / (1024**3):.2f} GiB "
+        f"({pinned_pool.total_bytes / 1e9:.2f} GB) across {len(OFFLOADED_LAYERS)}x{NUM_EXPERTS} experts"
+    )
+    print(
+        f"VRAM Hot-Cache Buffers  : {vram_cache.total_bytes / (1024**2):.2f} MB "
+        f"({cache_slots} slots/layer x {len(OFFLOADED_LAYERS)} layers)"
+    )
+    print(f"Static VRAM allocated   : {alloc_mb:.2f} MB ({alloc_mb / 1024:.2f} GiB)")
+    print(f"DriftGuard threshold    : cos_sim(h_3, h_11) < {coordinator.drift_threshold:.4f}")
+
+    return model, coordinator, pinned_pool, vram_cache, hook_handles
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="PreGate Stage 3 Asynchronous MoE Runtime")
+    parser.add_argument("--recalibrate", action="store_true", help="Re-run unmodified baseline & DriftGuard training")
+    parser.add_argument("--phase0-only", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA GPU is required.")
+    device = torch.device("cuda")
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+
+    if args.phase0_only:
+        build_or_load_baseline_and_drift_guard(tokenizer=tokenizer, force_recalibrate=True)
+        return
+
+    # Run Phase 0 in a clean subprocess if recalibration is needed so Phase 1's CUDA
+    # caching allocator never inherits Phase 0's 14.75 GB memory segments.
+    if args.recalibrate or not (os.path.exists(DRIFT_CKPT_PATH) and os.path.exists(BASELINE_REF_PATH)):
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--phase0-only"], check=True)
+
+    baseline_refs, drift_ckpt = build_or_load_baseline_and_drift_guard(
+        tokenizer=tokenizer,
+        force_recalibrate=False,
+    )
+
+    # Phase 1: Build PreGate runtime strictly < 6.5 GB VRAM
+    model, coordinator, pinned_pool, vram_cache, hook_handles = build_pregate_engine(
+        drift_ckpt=drift_ckpt,
+        device=device,
+    )
+
+    # Warm up cuBLAS/SDPA/ScoutNet/DriftGuard CUDA kernels (2 tokens) before resetting
+    # peak memory stats & telemetry counters so measurements reflect steady-state runtime.
+    with torch.inference_mode():
+        warm_enc = tokenizer("Warmup prompt:", return_tensors="pt")
+        _ = model.generate(
+            input_ids=warm_enc["input_ids"].to(device),
+            attention_mask=warm_enc["attention_mask"].to(device),
+            max_new_tokens=3,
+            do_sample=False,
+            pad_token_id=tokenizer.eos_token_id,
+        )
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    coordinator.telemetry = RuntimeTelemetry()
+
+    print("\n" + "=" * 72)
+    print(f"END-TO-END GENERATION VERIFICATION ({len(TEST_PROMPTS)} prompts, max_new_tokens={MAX_NEW_TOKENS})")
+    print("=" * 72)
+
+    pregate_outputs: list[torch.Tensor] = []
+    t_run0 = time.perf_counter()
+    with torch.inference_mode():
+        for i, prompt in enumerate(TEST_PROMPTS):
+            enc = tokenizer(prompt, return_tensors="pt")
+            input_ids = enc["input_ids"].to(device)
+            attn_mask = enc["attention_mask"].to(device)
+
+            gen = model.generate(
+                input_ids=input_ids,
+                attention_mask=attn_mask,
+                max_new_tokens=MAX_NEW_TOKENS,
+                do_sample=False,
+                pad_token_id=tokenizer.eos_token_id,
+            )
+            new_tokens = gen[0, input_ids.shape[1] :].cpu()
+            pregate_outputs.append(new_tokens)
+
+            ref_tokens = baseline_refs["outputs"][i]["new_tokens"]
+            exact_match = torch.equal(new_tokens, ref_tokens)
+            tok_match = int((new_tokens == ref_tokens).sum().item())
+            decoded = tokenizer.decode(new_tokens, skip_special_tokens=True)
+            preview = decoded.replace("\n", " ")[:120]
+            print(f"[Prompt {i+1}] Token match: {tok_match}/{len(ref_tokens)} (exact={exact_match}) | {preview}...")
+
+    coordinator.telemetry.finalize_cuda_timings()
+    total_gen_sec = time.perf_counter() - t_run0
+
+    for h in hook_handles:
+        h.remove()
+
+    # ------------------------------------------------------------------
+    # Report Peak VRAM Drop, Exact Equivalence, Hit Rate & PCIe Overlap
+    # ------------------------------------------------------------------
+    tel = coordinator.telemetry
+    pregate_peak_alloc_mb = torch.cuda.max_memory_allocated() / (1024**2)
+    pregate_peak_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
+    base_peak_alloc_mb = baseline_refs["peak_allocated_bytes"] / (1024**2)
+    base_peak_res_mb = baseline_refs["peak_reserved_bytes"] / (1024**2)
+
+    total_new_tokens = sum(int(t.numel()) for t in pregate_outputs)
+    matched_tokens = sum(
+        int((pregate_outputs[i] == baseline_refs["outputs"][i]["new_tokens"]).sum().item())
+        for i in range(len(TEST_PROMPTS))
+    )
+
+    overall_hit_pct = 100.0 * tel.total_expert_hits / max(1, tel.total_expert_lookups)
+    decode_hit_pct = 100.0 * tel.decode_expert_hits / max(1, tel.decode_expert_lookups)
+    prefill_hit_pct = 100.0 * tel.prefill_expert_hits / max(1, tel.prefill_expert_lookups)
+    hidden_dma_ms = max(0.0, tel.total_dma_ms - tel.total_exposed_wait_ms)
+    overlap_pct = 100.0 * hidden_dma_ms / max(1e-6, tel.total_dma_ms)
+
+    print("\n" + "=" * 72)
+    print("STAGE 3 END-TO-END PREGATE TELEMETRY SUMMARY")
+    print("=" * 72)
+    print(f"Baseline Peak VRAM (unmodified) : {base_peak_alloc_mb:.2f} MB alloc | {base_peak_res_mb:.2f} MB reserved ({base_peak_res_mb/1024:.2f} GiB)")
+    print(f"PreGate Peak VRAM               : {pregate_peak_alloc_mb:.2f} MB alloc ({pregate_peak_alloc_mb/1024:.2f} GiB) | {pregate_peak_res_mb:.2f} MB reserved ({pregate_peak_res_mb/1024:.2f} GiB)")
+    print(f"VRAM Reduction (reserved)       : {base_peak_res_mb - pregate_peak_res_mb:.2f} MB saved ({(1 - pregate_peak_res_mb/base_peak_res_mb)*100:.1f}% drop)")
+    print(f"Output Fidelity vs Baseline     : {matched_tokens}/{total_new_tokens} tokens identical ({100.0*matched_tokens/total_new_tokens:.2f}%)")
+    print(f"Generation Speed                : {total_new_tokens} tokens in {total_gen_sec:.2f}s ({total_new_tokens/total_gen_sec:.2f} tok/s)")
+    print("-" * 72)
+    print(f"Decode Cache Hit Rate           : {decode_hit_pct:.2f}% ({tel.decode_expert_hits}/{tel.decode_expert_lookups} expert lookups)")
+    print(f"Prefill Cache Hit Rate          : {prefill_hit_pct:.2f}% ({tel.prefill_expert_hits}/{tel.prefill_expert_lookups} expert lookups)")
+    print(f"Overall Cache Hit Rate          : {overall_hit_pct:.2f}% ({tel.total_expert_hits}/{tel.total_expert_lookups} expert lookups)")
+    print(f"ScoutNet Invocations            : {tel.scout_invocations} (avg {tel.total_scout_ms/max(1,tel.scout_invocations):.3f} ms/token GPU)")
+    print(f"DriftGuard Checks / Triggers    : {tel.drift_checks} checks / {tel.drift_triggers} triggers ({100.0*tel.drift_triggers/max(1,tel.drift_checks):.1f}%)")
+    print(f"Async DMA Copies Issued         : {tel.prefetched_experts_copied} Scout + {tel.drift_patch_copies} DriftGuard | {tel.demand_miss_copies} synchronous misses")
+    print(f"PCIe Async Overlap Telemetry    : Total DMA={tel.total_dma_ms:.2f} ms | Exposed Compute Stall={tel.total_exposed_wait_ms:.2f} ms | Hidden={hidden_dma_ms:.2f} ms ({overlap_pct:.1f}% overlapped)")
+    layer_hit_str = " | ".join(
+        f"L{l}:{100.0*tel.per_layer_decode_hits[l]/max(1,tel.per_layer_decode_lookups[l]):.1f}%"
+        for l in OFFLOADED_LAYERS
+    )
+    print(f"Per-Layer Decode Hit Rate       : {layer_hit_str}")
+
+
+if __name__ == "__main__":
+    main()
