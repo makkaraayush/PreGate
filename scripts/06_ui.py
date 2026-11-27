@@ -74,6 +74,12 @@ class EngineState:
         with self.lock:
             self._load_unlocked(k_slots if k_slots is not None else self.k_slots)
 
+    def unload(self) -> None:
+        with self.lock:
+            self._unload_unlocked()
+            self.status = "unloaded"
+            self.error = None
+
     def _unload_unlocked(self) -> None:
         if self.tracker is not None:
             self.tracker.remove()
@@ -460,6 +466,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="tabs">
     <button class="tab-btn active" onclick="switchTab('chat')">Interactive Chat &amp; Telemetry</button>
     <button class="tab-btn" onclick="switchTab('compare')">Regular vs. PreGate Comparison</button>
+    <button id="power-btn" class="btn" onclick="toggleModelPower()" title="Unload model from VRAM &amp; RAM or reload">Unload Model</button>
+    <button id="shutdown-btn" class="btn" style="border-color:rgba(239,68,68,0.45);color:#fca5a5" onclick="shutdownServer()" title="Unload model and stop the background server">Shutdown UI</button>
   </div>
 </header>
 
@@ -477,10 +485,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </select>
         </label>
         <label>Max Tokens:
-          <input id="max-tokens" type="number" value="128" min="8" max="512" style="width:72px">
+          <input id="max-tokens" type="number" value="160" min="8" max="512" style="width:72px">
         </label>
         <label>Temp:
-          <input id="temp" type="number" value="0.0" min="0.0" max="1.5" step="0.1" style="width:62px">
+          <input id="temp" type="number" value="0.6" min="0.0" max="1.5" step="0.1" style="width:62px">
         </label>
         <label><input id="raw-mode" type="checkbox"> Raw Completion Mode</label>
         <button class="btn" onclick="resetChat()">Clear Chat</button>
@@ -623,6 +631,15 @@ function updateGlobalStatus(data) {
   document.getElementById('gpu-pill').textContent = `${data.gpu_name} | ${data.total_vram_gib} GiB VRAM`;
   document.getElementById('k-select').value = String(data.k_slots);
 
+  const pbtn = document.getElementById('power-btn');
+  if (data.status === 'unloaded') {
+    pbtn.textContent = 'Load Model';
+    pbtn.disabled = isBusy;
+  } else {
+    pbtn.textContent = 'Unload Model';
+    pbtn.disabled = (data.status !== 'ready') || isBusy;
+  }
+
   const res = data.peak_res_vram_gib || 0;
   const tot = data.total_vram_gib || 16;
   const pct = Math.min(100, (res / tot) * 100);
@@ -642,7 +659,7 @@ function updateGlobalStatus(data) {
   document.getElementById('cmp-btn').disabled = (data.status !== 'ready') || isBusy;
 
   if (data.benchmark_results) renderBenchmarkTable(data.benchmark_results);
-  if (data.last_stats) renderTurnStats(data.last_stats);
+  if (data.last_stats && data.status !== 'unloaded') renderTurnStats(data.last_stats);
 }
 
 function renderTurnStats(s) {
@@ -836,6 +853,46 @@ async function reloadK() {
   await pollStatus();
 }
 
+async function toggleModelPower() {
+  if (isBusy) return;
+  const pbtn = document.getElementById('power-btn');
+  isBusy = true;
+  pbtn.disabled = true;
+  if (pbtn.textContent === 'Unload Model') {
+    document.getElementById('status-pill').textContent = 'UNLOADING...';
+    document.getElementById('status-pill').className = 'pill busy';
+    await fetch('/api/unload', { method: 'POST' });
+    appendMsg('assistant', 'Model unloaded. GPU VRAM and pinned DDR5 RAM have been released. Click "Load Model" anytime to resume.');
+  } else {
+    const k = Number(document.getElementById('k-select').value || 16);
+    document.getElementById('status-pill').textContent = `LOADING (K=${k})...`;
+    document.getElementById('status-pill').className = 'pill busy';
+    await fetch('/api/reload', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ k }),
+    });
+  }
+  isBusy = false;
+  await pollStatus();
+}
+
+async function shutdownServer() {
+  if (isBusy) return;
+  isBusy = true;
+  document.getElementById('status-pill').textContent = 'SHUTTING DOWN...';
+  document.getElementById('status-pill').className = 'pill error';
+  try {
+    await fetch('/api/shutdown', { method: 'POST' });
+  } catch (e) {}
+  document.getElementById('status-pill').textContent = 'OFFLINE';
+  document.getElementById('send-btn').disabled = true;
+  document.getElementById('cmp-btn').disabled = true;
+  document.getElementById('power-btn').disabled = true;
+  document.getElementById('shutdown-btn').disabled = true;
+  appendMsg('assistant', 'Server stopped cleanly and all GPU/RAM resources were freed. You can close this browser tab.');
+}
+
 async function runLiveCompare() {
   if (isBusy) return;
   const prompt = document.getElementById('cmp-prompt').value.trim();
@@ -971,6 +1028,23 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True})
                 return
 
+            if parsed.path == "/api/unload":
+                state.unload()
+                self._send_json(200, state.snapshot())
+                return
+
+            if parsed.path == "/api/shutdown":
+                self._send_json(200, {"ok": True})
+                srv = self.server
+                def _stop() -> None:
+                    time.sleep(0.15)
+                    state.unload()
+                    srv.shutdown()
+                    srv.server_close()
+                    os._exit(0)
+                threading.Thread(target=_stop, daemon=True).start()
+                return
+
             if parsed.path == "/api/reload":
                 req = self._read_json()
                 new_k = int(req.get("k", state.k_slots))
@@ -1063,7 +1137,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         )
                         stop_crit = (
                             StoppingCriteriaList(
-                                [chat_mod.TailStopCriteria(state.tokenizer, prompt_len, ["\nUser:", "\nHuman:"])]
+                                [chat_mod.TailStopCriteria(state.tokenizer, prompt_len, chat_mod.STOP_MARKERS)]
                             )
                             if not raw_mode
                             else StoppingCriteriaList()
@@ -1073,6 +1147,8 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                             "attention_mask": attention_mask,
                             "max_new_tokens": max_tok,
                             "pad_token_id": state.tokenizer.eos_token_id,
+                            "repetition_penalty": 1.15,
+                            "no_repeat_ngram_size": 4,
                             "streamer": streamer,
                             "stopping_criteria": stop_crit,
                         }
@@ -1080,6 +1156,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                             gen_kwargs["do_sample"] = True
                             gen_kwargs["temperature"] = temp
                             gen_kwargs["top_p"] = 0.9
+                            gen_kwargs["top_k"] = 50
                         else:
                             gen_kwargs["do_sample"] = False
 
@@ -1093,9 +1170,27 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         th = threading.Thread(target=_run)
                         th.start()
 
+                        pending = ""
+                        stop_hit = False
                         for chunk in streamer:
-                            if chunk:
-                                _emit("token", {"text": chunk})
+                            if not chunk or stop_hit:
+                                continue
+                            pending += chunk
+                            for marker in chat_mod.STOP_MARKERS:
+                                if marker in pending:
+                                    head = pending.split(marker, 1)[0]
+                                    if head:
+                                        _emit("token", {"text": head})
+                                    pending = ""
+                                    stop_hit = True
+                                    break
+                            if not stop_hit and len(pending) > 10:
+                                emit_part = pending[:-10]
+                                pending = pending[-10:]
+                                if emit_part:
+                                    _emit("token", {"text": emit_part})
+                        if pending and not stop_hit:
+                            _emit("token", {"text": pending})
                         th.join()
                         torch.cuda.synchronize()
                         elapsed = time.perf_counter() - t0
@@ -1104,7 +1199,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         gen_toks = int(out_ids.shape[1] - prompt_len)
                         full_reply = state.tokenizer.decode(out_ids[0, prompt_len:], skip_special_tokens=True)
                         if not raw_mode:
-                            for marker in ("\nUser:", "\nHuman:"):
+                            for marker in chat_mod.STOP_MARKERS:
                                 if marker in full_reply:
                                     full_reply = full_reply.split(marker, 1)[0]
                         full_reply = full_reply.strip()

@@ -134,11 +134,19 @@ def get_host_memory_gib() -> dict[str, float]:
 # Conversation Formatting, Stop Sequences & Expert Activation Hooks
 # ==============================================================================
 
+STOP_MARKERS = ["\nUser:", "\nHuman:", "\nAssistant:", "\nAssistant 2:", "\nQuestion:"]
+
 DEFAULT_SYSTEM_PREAMBLE = (
-    "A helpful technical dialogue between a User and an AI engineering Assistant. "
-    "The Assistant answers clearly, accurately, and concisely.\n\n"
-    "User: What is 15 + 27?\n"
-    "Assistant: 15 + 27 = 42.\n\n"
+    "Below is a helpful, detailed technical conversation between a User and a knowledgeable Assistant.\n\n"
+    "User: How does photosynthesis work?\n"
+    "Assistant: Photosynthesis is the biological process by which plants, algae, and certain bacteria convert "
+    "light energy into chemical energy. Inside chloroplasts, chlorophyll pigments absorb sunlight to split water "
+    "molecules into oxygen, protons, and electrons, while driving the Calvin cycle to fix carbon dioxide from "
+    "the air into glucose.\n\n"
+    "User: Explain what RAM does in a computer.\n"
+    "Assistant: Random Access Memory (RAM) is high-speed volatile system memory that temporarily holds the "
+    "operating system, active applications, and working datasets so the CPU can read and write them in nanoseconds "
+    "rather than waiting for slower SSD or hard-drive storage.\n\n"
 )
 
 
@@ -146,7 +154,7 @@ def format_chat_prompt(history: list[tuple[str, str]], user_msg: str, raw_mode: 
     if raw_mode:
         return user_msg
     parts = [DEFAULT_SYSTEM_PREAMBLE]
-    for u, a in history[-6:]:
+    for u, a in history[-3:]:
         parts.append(f"User: {u}\nAssistant: {a}\n\n")
     parts.append(f"User: {user_msg}\nAssistant:")
     return "".join(parts)
@@ -445,7 +453,7 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
 
         streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
         stop_crit = (
-            StoppingCriteriaList([TailStopCriteria(tokenizer, prompt_len, ["\nUser:", "\nHuman:"])])
+            StoppingCriteriaList([TailStopCriteria(tokenizer, prompt_len, STOP_MARKERS)])
             if not raw_mode
             else StoppingCriteriaList()
         )
@@ -455,6 +463,8 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
             "attention_mask": attention_mask,
             "max_new_tokens": args.max_new_tokens,
             "pad_token_id": tokenizer.eos_token_id,
+            "repetition_penalty": 1.15,
+            "no_repeat_ngram_size": 4,
             "streamer": streamer,
             "stopping_criteria": stop_crit,
         }
@@ -462,6 +472,7 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
             gen_kwargs["do_sample"] = True
             gen_kwargs["temperature"] = args.temp
             gen_kwargs["top_p"] = 0.9
+            gen_kwargs["top_k"] = 50
         else:
             gen_kwargs["do_sample"] = False
 
@@ -488,7 +499,7 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         out_ids = output_holder["out"]
         gen_toks = int(out_ids.shape[1] - prompt_len)
         full_reply = tokenizer.decode(out_ids[0, prompt_len:], skip_special_tokens=True)
-        for marker in ("\nUser:", "\nHuman:"):
+        for marker in STOP_MARKERS:
             if marker in full_reply:
                 full_reply = full_reply.split(marker, 1)[0]
         full_reply = full_reply.strip()
@@ -731,7 +742,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Interactive Chat & Regular-vs-PreGate Comparator")
     parser.add_argument("--k", type=int, default=16, help="Hot VRAM cache slots per layer (e.g., 8, 12, 16, 24)")
     parser.add_argument("--max-new-tokens", type=int, default=128, help="Max tokens per reply")
-    parser.add_argument("--temp", type=float, default=0.0, help="Sampling temperature (0 = greedy)")
+    parser.add_argument("--temp", type=float, default=0.6, help="Sampling temperature (0 = greedy)")
     parser.add_argument("--raw", action="store_true", help="Use raw prompt completion instead of User/Assistant wrapper")
     parser.add_argument("--compare", action="store_true", help="Run Regular OLMoE vs. PreGate comparison on a prompt")
     parser.add_argument(
