@@ -138,6 +138,9 @@ python scripts/04_benchmark.py             # pass --plot-only to regenerate plot
 # Stage 5: Launch interactive chat with live VRAM/RAM/expert telemetry or compare vs. regular OLMoE
 python scripts/05_chat.py --k 16
 python scripts/05_chat.py --compare --k 16 --prompt "Explain asynchronous CUDA streams:"
+
+# Stage 6: Launch local Web UI (streaming chat, live telemetry sidebar, and visual comparison)
+python scripts/06_ui.py --port 7860 --k 16
 ```
 
 ### Repository Structure
@@ -149,7 +152,8 @@ PreGate/
 │   ├── 02_train_scout.py
 │   ├── 03_async_engine.py
 │   ├── 04_benchmark.py
-│   └── 05_chat.py
+│   ├── 05_chat.py
+│   └── 06_ui.py
 ├── results/
 │   └── benchmark_results.json
 ├── assets/
@@ -169,6 +173,7 @@ PreGate/
 | `scripts/03_async_engine.py` | Zero-copy `safetensors` streaming loader, `PinnedExpertPool`, `VRAMExpertCache`, `PreGateCoordinator`, and `DriftGuard` calibration. |
 | `scripts/04_benchmark.py` | Subprocess-isolated PCIe bandwidth probe, 4-way architectural ablation (`K=16`), and Pareto frontier sweep (`K=8..24`). |
 | `scripts/05_chat.py` | Interactive streaming chat CLI with live VRAM/RAM/expert telemetry and Regular-vs-PreGate `--compare` runner. |
+| `scripts/06_ui.py` | Local Web UI (`http://127.0.0.1:7860`) with SSE chat streaming, live memory/cache/expert sidebar, and side-by-side comparator. |
 | `results/benchmark_results.json` | Raw machine-readable benchmark telemetry backing Tables 1 and 2. |
 | `assets/pregate_benchmark_results.png` | 2x2 MLSys summary figure (ablation throughput, per-layer hit rate, Pareto frontier, latency breakdown). |
 | `assets/scout_training_metrics.png` | Stage 2 `ScoutNet` convergence, Recall@K evaluation, and per-layer decay curves. |
