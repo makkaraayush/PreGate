@@ -1016,14 +1016,27 @@ def build_pregate_engine(
             requires_grad=False,
         )
 
+    pinned_layers = 0
+    pageable_fallback_layers: list[int] = []
     for layer_idx in OFFLOADED_LAYERS:
         layer = model.model.layers[layer_idx]
         act_fn = layer.mlp.experts.act_fn
-        packed_pinned = torch.empty(
-            (NUM_EXPERTS, 3 * inter_dim, hidden_dim),
-            dtype=torch.bfloat16,
-            pin_memory=True,
-        )
+        try:
+            packed_pinned = torch.empty(
+                (NUM_EXPERTS, 3 * inter_dim, hidden_dim),
+                dtype=torch.bfloat16,
+                pin_memory=True,
+            )
+            pinned_layers += 1
+        except RuntimeError:
+            # Windows WDDM pinned-memory limit can tighten when browsers/IDEs hold RAM;
+            # fall back cleanly to pageable DDR5 for remaining layers rather than failing OOM.
+            packed_pinned = torch.empty(
+                (NUM_EXPERTS, 3 * inter_dim, hidden_dim),
+                dtype=torch.bfloat16,
+                pin_memory=False,
+            )
+            pageable_fallback_layers.append(layer_idx)
         pinned_pool.register_packed_layer(layer_idx, packed_pinned)
         layer.mlp.experts = PreGateExpertsModule(
             layer_idx=layer_idx,
@@ -1031,6 +1044,11 @@ def build_pregate_engine(
             act_fn=act_fn,
             coordinator=coordinator,
         ).to(device)
+    if pageable_fallback_layers:
+        print(
+            f"[Note] WDDM pinned pool quota reached; {pinned_layers} layers pinned in DDR5, "
+            f"layers {pageable_fallback_layers} using pageable DDR5 fallback."
+        )
 
     # Materialize rotary_emb buffer directly on GPU (not stored in safetensors)
     model.model.rotary_emb = OlmoeRotaryEmbedding(config=config).to(device)
