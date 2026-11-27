@@ -24,9 +24,12 @@ import torch
 import torch.nn as nn
 
 
-DATASET_PATH = "scout_dataset.pt"
-CHECKPOINT_PATH = "scout_net.pt"
-PLOT_PATH = "scout_training_metrics.png"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATASET_PATH = os.path.join(REPO_ROOT, "checkpoints", "scout_dataset.pt")
+CHECKPOINT_PATH = os.path.join(REPO_ROOT, "checkpoints", "scout_net.pt")
+PLOT_PATH = os.path.join(REPO_ROOT, "assets", "scout_training_metrics.png")
+os.makedirs(os.path.dirname(CHECKPOINT_PATH), exist_ok=True)
+os.makedirs(os.path.dirname(PLOT_PATH), exist_ok=True)
 
 SEED = 42
 EPOCHS = 40

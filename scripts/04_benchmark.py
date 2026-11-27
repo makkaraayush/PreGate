@@ -33,8 +33,11 @@ import torch
 from transformers import AutoTokenizer
 
 
-RESULTS_JSON_PATH = "benchmark_results.json"
-PLOT_PATH = "pregate_benchmark_results.png"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RESULTS_JSON_PATH = os.path.join(REPO_ROOT, "results", "benchmark_results.json")
+PLOT_PATH = os.path.join(REPO_ROOT, "assets", "pregate_benchmark_results.png")
+os.makedirs(os.path.dirname(RESULTS_JSON_PATH), exist_ok=True)
+os.makedirs(os.path.dirname(PLOT_PATH), exist_ok=True)
 ENGINE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "03_async_engine.py")
 
 

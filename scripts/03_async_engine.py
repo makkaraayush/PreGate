@@ -38,10 +38,13 @@ from transformers.utils import cached_file
 
 
 MODEL_ID = "allenai/OLMoE-1B-7B-0924"
-SCOUT_CKPT_PATH = "scout_net.pt"
-DATASET_PATH = "scout_dataset.pt"
-DRIFT_CKPT_PATH = "drift_guard.pt"
-BASELINE_REF_PATH = "baseline_refs.pt"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CHECKPOINTS_DIR = os.path.join(REPO_ROOT, "checkpoints")
+os.makedirs(CHECKPOINTS_DIR, exist_ok=True)
+SCOUT_CKPT_PATH = os.path.join(CHECKPOINTS_DIR, "scout_net.pt")
+DATASET_PATH = os.path.join(CHECKPOINTS_DIR, "scout_dataset.pt")
+DRIFT_CKPT_PATH = os.path.join(CHECKPOINTS_DIR, "drift_guard.pt")
+BASELINE_REF_PATH = os.path.join(CHECKPOINTS_DIR, "baseline_refs.pt")
 
 RESIDENT_LAYERS = [0, 1, 2, 3]
 OFFLOADED_LAYERS = list(range(4, 16))  # Layers 4..15 (12 layers)

@@ -23,7 +23,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 
 MODEL_ID = "allenai/OLMoE-1B-7B-0924"
-OUTPUT_PATH = "scout_dataset.pt"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTPUT_PATH = os.path.join(REPO_ROOT, "checkpoints", "scout_dataset.pt")
+os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
 SCOUT_INPUT_LAYER = 3
 TARGET_LAYERS = list(range(4, 16))  # Layers 4..15 (12 MoE layers)
 NUM_EXPERTS = 64

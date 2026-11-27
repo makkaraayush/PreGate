@@ -18,14 +18,14 @@
 
 ## System Architecture: The Triple-AI Hybrid Rewire
 
-![PreGate Systems Evaluation](pregate_benchmark_results.png)
+![PreGate Systems Evaluation](assets/pregate_benchmark_results.png)
 
 In standard `bfloat16` execution, `OLMoE-1B-7B` packs all 64 experts per layer into contiguous 3D parameter tensors (`gate_up_proj` and `down_proj`), consuming `14.41 GiB` reserved VRAM (`13.03 GiB` allocated) even before scaling KV cache budgets. Offloading experts on demand stalls the GPU at every layer boundary because router indices are resolved immediately before the expert matrix multiplies. PreGate replaces reactive demand paging with four coordinated components:
 
-1. **Zero-Copy Streaming Loader and `PinnedExpertPool` (`03_async_engine.py`)**
+1. **Zero-Copy Streaming Loader and `PinnedExpertPool` (`scripts/03_async_engine.py`)**
    Instead of loading a full `14 GB` state dict into pageable CPU memory before eviction, `build_pregate_engine` initializes the model via `init_empty_weights()` and streams cold shards directly from `safetensors.safe_open` into GPU shared weights (Layers 0-3 + shared attention/norms/routers) and a page-locked DDR5 warehouse (`9.00 GiB` / `9.66 GB` across Layers 4-15). Each expert's `gate_up_proj` and `down_proj` weights are packed contiguously as `[64, 3072, 2048]` `bfloat16`, making every expert fetch a single contiguous `12 MiB` DMA transfer (`44.73 GB/s` pinned single-slice vs. `34.24 GB/s` pageable).
 
-2. **`ScoutNet` Early-Layer Lookahead Predictor (`02_train_scout.py`)**
+2. **`ScoutNet` Early-Layer Lookahead Predictor (`scripts/02_train_scout.py`)**
    Wired to Layer 3's residual output via a forward hook, `ScoutNet` (`1,447,168` parameters, `5.52 MB` in FP32) scores all 64 experts across Layers 4 through 15 in a single `79.90 us` pass:
    ```text
    Layer 3 Hidden State [B, 2048]
@@ -34,7 +34,7 @@ In standard `bfloat16` execution, `OLMoE-1B-7B` packs all 64 experts per layer i
    ```
    Trained in `3.86s` on `10,164` harvested hidden-state/routing pairs across 62 multi-domain sequences (sequence-aware split: `8,860` train / `1,304` validation), `ScoutNet` achieves `80.42%` Recall@8, `91.46%` Recall@12, and `95.53%` Recall@16 (compared against `23.25%` / `32.42%` / `40.59%` for static frequency baselines).
 
-   ![ScoutNet Training Metrics](scout_training_metrics.png)
+   ![ScoutNet Training Metrics](assets/scout_training_metrics.png)
 
 3. **Confidence-Gated `PreGateCoordinator` and Unified `VRAMExpertCache`**
    Each offloaded layer (`L4-L15`) maintains a fixed-size `LayerSlotCache` (`[K, 3072, 2048]`, `bfloat16`) with LRU eviction and Belady's MIN ascending order for prefill. Launching blindly for all `K` predicted experts causes severe cache thrashing when routing confidence is diffuse. `PreGateCoordinator` therefore filters `ScoutNet` probabilities with confidence gating (`PREFETCH_PROB_THRESH = 0.45`, capped at `min(K, PREFETCH_MAX_K)` with `PREFETCH_MAX_K = 8`) and dispatches non-blocking H2D transfers onto `prefetch_stream`, synchronized per layer through lightweight `torch.cuda.Event` markers.
@@ -46,7 +46,7 @@ In standard `bfloat16` execution, `OLMoE-1B-7B` packs all 64 experts per layer i
 
 ## Benchmark & Ablation Studies
 
-All benchmarks were executed in isolated worker subprocesses (`04_benchmark.py`) over identical prompts (`320` generated tokens, seeded cache state across `K`-slot sweeps) on a warmed `allenai/OLMoE-1B-7B-0924` instance. Unmodified resident execution serves as the compute ceiling at `13.03 GiB` allocated / `14.41 GiB` reserved VRAM (`58.66 tok/s`, `5.46 s` for 320 tokens).
+All benchmarks were executed in isolated worker subprocesses (`scripts/04_benchmark.py`) over identical prompts (`320` generated tokens, seeded cache state across `K`-slot sweeps) on a warmed `allenai/OLMoE-1B-7B-0924` instance. Unmodified resident execution serves as the compute ceiling at `13.03 GiB` allocated / `14.41 GiB` reserved VRAM (`58.66 tok/s`, `5.46 s` for 320 tokens).
 
 ### PCIe Host-to-Device Bandwidth Probe
 
@@ -93,7 +93,7 @@ Measured directly between DDR5 system RAM and RTX 5080 GDDR7 over the active PCI
 * **Verified Hardware Testbed Disclosure:** All benchmarks were captured on an **NVIDIA GeForce RTX 5080** (`16303 MiB`, Blackwell `sm_120`, CUDA 13.5 UMD), **AMD Ryzen 7 9800X3D**, and **32 GiB (`2 x 16 GiB`) G.SKILL DDR5-6000** connected via native **PCIe Gen 5 x16** (`pcie_gen_current=5`, `pcie_gen_max=5`, `pcie_width=16`), NOT a PCIe 4.0 riser (`~24 GB/s` was observed only on `192 MiB` *pageable* host bursts; pinned DDR5 transfers reached `41.07-44.73 GB/s`). Consequently, on PCIe Gen 5 x16 under Windows WDDM, Python dispatch/sync overhead nearly cancels out the `1.59 ms/tok` wire-stall advantage over static caching; PreGate's wall-clock throughput win is expected to widen substantially on PCIe Gen 4/3 links or larger expert dimensions (`>12 MiB`/expert).
 * **Prefill Batch-Size Sparsity Collapse:** When processing large prompt prefills (`B >= 8` tokens simultaneously), the union of top-8 expert indices rapidly approaches all 64 experts per layer. PreGate targets single-stream / small-batch autoregressive decode where per-token sparsity remains bounded.
 * **Kernel Accumulation Precision (`grouped_mm` vs. `F.linear`):** `transformers 5.24.1` defaults `OLMoE` to CUTLASS `grouped_mm` on Blackwell, whereas `PreGateExpertsModule` executes `F.linear` + `index_add_` (matching OLMoE's eager implementation) to avoid empty-bin `grouped_mm` overhead during single-token `S=8` cache lookups. Even on unmodified resident `OLMoE`, `eager` vs. `grouped_mm` agrees on `170/320` greedy tokens due to 1-ULP `bfloat16` rounding on narrow logit margins. Across the standalone Stage 3 5-prompt verification (`320` tokens), PreGate produces exact layer matches against `eager` (`0.000000` max diff when kernels align) and matches `219/320` (`68.44%`) greedy tokens (`64/64` on Prompts 2 and 5, `60/64` on Prompt 3) against the `grouped_mm` baseline.
-* **Host Commit Constraints on 32 GB Systems:** Pinning `9.00 GiB` of expert weights via `cuMemHostAlloc` requires avoiding transient `from_pretrained` full-model CPU staging on 32 GB Windows hosts (`commit_limit` exhaustion). Using `03_async_engine.py`'s `init_empty_weights()` + `safetensors.safe_open` zero-copy loader avoids this spike.
+* **Host Commit Constraints on 32 GB Systems:** Pinning `9.00 GiB` of expert weights via `cuMemHostAlloc` requires avoiding transient `from_pretrained` full-model CPU staging on 32 GB Windows hosts (`commit_limit` exhaustion). Using `scripts/03_async_engine.py`'s `init_empty_weights()` + `safetensors.safe_open` zero-copy loader avoids this spike.
 
 ---
 
@@ -121,29 +121,48 @@ pip install -r requirements.txt
 
 ```bash
 # Stage 1: Inspect OLMoE module shapes and harvest Layer 3 states + L4-L15 routing labels (~19s)
-python 01_inspect_and_harvest.py
+python scripts/01_inspect_and_harvest.py
 
 # Stage 2: Train ScoutNet on harvested routing traces & plot training curves (~4s)
-python 02_train_scout.py
+python scripts/02_train_scout.py
 
 # Stage 3: Calibrate DriftGuard at Layer 11 and verify zero-copy streaming async engine
-python 03_async_engine.py          # pass --recalibrate to force DriftGuard retraining
+python scripts/03_async_engine.py          # pass --recalibrate to force DriftGuard retraining
 
 # Stage 4: Run PCIe bandwidth probe, 4-way ablation (K=16), and Pareto sweep (K=8..24)
-python 04_benchmark.py             # pass --plot-only to regenerate plots from benchmark_results.json
+python scripts/04_benchmark.py             # pass --plot-only to regenerate plots from results/benchmark_results.json
 ```
 
 ### Repository Structure
 
+```text
+PreGate/
+├── scripts/
+│   ├── 01_inspect_and_harvest.py
+│   ├── 02_train_scout.py
+│   ├── 03_async_engine.py
+│   └── 04_benchmark.py
+├── results/
+│   └── benchmark_results.json
+├── assets/
+│   ├── pregate_benchmark_results.png
+│   └── scout_training_metrics.png
+├── checkpoints/                          # gitignored (*.pt)
+├── .gitignore
+├── LICENSE
+├── README.md
+└── requirements.txt
+```
+
 | File | Description |
 | :--- | :--- |
-| `01_inspect_and_harvest.py` | Hooks `OLMoE-1B-7B-0924` Layer 3 hidden states and Layers 4-15 top-8 router decisions into `scout_dataset.pt`. |
-| `02_train_scout.py` | Trains 2-layer `ScoutNet` (`BCEWithLogitsLoss`, sequence-aware split) and renders `scout_training_metrics.png`. |
-| `03_async_engine.py` | Zero-copy `safetensors` streaming loader, `PinnedExpertPool`, `VRAMExpertCache`, `PreGateCoordinator`, and `DriftGuard` calibration. |
-| `04_benchmark.py` | Subprocess-isolated PCIe bandwidth probe, 4-way architectural ablation (`K=16`), and Pareto frontier sweep (`K=8..24`). |
-| `benchmark_results.json` | Raw machine-readable benchmark telemetry backing Tables 1 and 2. |
-| `pregate_benchmark_results.png` | 2x2 MLSys summary figure (ablation throughput, per-layer hit rate, Pareto frontier, latency breakdown). |
-| `scout_training_metrics.png` | Stage 2 `ScoutNet` convergence, Recall@K evaluation, and per-layer decay curves. |
+| `scripts/01_inspect_and_harvest.py` | Hooks `OLMoE-1B-7B-0924` Layer 3 hidden states and Layers 4-15 top-8 router decisions into `checkpoints/scout_dataset.pt`. |
+| `scripts/02_train_scout.py` | Trains 2-layer `ScoutNet` (`BCEWithLogitsLoss`, sequence-aware split) and renders `assets/scout_training_metrics.png`. |
+| `scripts/03_async_engine.py` | Zero-copy `safetensors` streaming loader, `PinnedExpertPool`, `VRAMExpertCache`, `PreGateCoordinator`, and `DriftGuard` calibration. |
+| `scripts/04_benchmark.py` | Subprocess-isolated PCIe bandwidth probe, 4-way architectural ablation (`K=16`), and Pareto frontier sweep (`K=8..24`). |
+| `results/benchmark_results.json` | Raw machine-readable benchmark telemetry backing Tables 1 and 2. |
+| `assets/pregate_benchmark_results.png` | 2x2 MLSys summary figure (ablation throughput, per-layer hit rate, Pareto frontier, latency breakdown). |
+| `assets/scout_training_metrics.png` | Stage 2 `ScoutNet` convergence, Recall@K evaluation, and per-layer decay curves. |
 | `requirements.txt` | Python package dependencies. |
 
 ---
