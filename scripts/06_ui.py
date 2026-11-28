@@ -509,7 +509,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </select>
         </label>
         <label>Max Tokens:
-          <input id="max-tokens" type="number" value="256" min="8" max="512" style="width:72px">
+          <input id="max-tokens" type="number" value="768" min="8" max="2048" style="width:76px">
         </label>
         <label>Temp:
           <input id="temp" type="number" value="0.2" min="0.0" max="1.5" step="0.1" style="width:62px">
@@ -783,7 +783,8 @@ function appendMsg(role, text) {
   div.className = 'msg ' + role;
   const rdiv = document.createElement('div');
   rdiv.className = 'msg-role';
-  rdiv.textContent = role === 'user' ? 'You' : 'OLMoE-1B-7B (PreGate)';
+  const mKey = (document.getElementById('model-select') || {}).value || 'instruct';
+  rdiv.textContent = role === 'user' ? 'You' : (mKey === 'instruct' ? 'OLMoE-1B-7B-Instruct (PreGate)' : 'OLMoE-1B-7B-Base (PreGate)');
   const body = document.createElement('div');
   body.textContent = text;
   div.appendChild(rdiv);
