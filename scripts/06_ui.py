@@ -509,7 +509,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </select>
         </label>
         <label>Max Tokens:
-          <input id="max-tokens" type="number" value="768" min="8" max="2048" style="width:76px">
+          <input id="max-tokens" type="number" value="2048" min="8" max="4096" style="width:78px">
         </label>
         <label>Temp:
           <input id="temp" type="number" value="0.2" min="0.0" max="1.5" step="0.1" style="width:62px">
@@ -1129,7 +1129,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                 req = self._read_json()
                 user_msg = str(req.get("message", "")).strip()
                 raw_mode = bool(req.get("raw_mode", False))
-                max_tok = int(req.get("max_new_tokens", 128))
+                max_tok = int(req.get("max_new_tokens", 2048))
                 temp = float(req.get("temp", 0.0))
                 req_history = req.get("history", [])
                 history = [(str(u), str(a)) for u, a in req_history]

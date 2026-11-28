@@ -865,7 +865,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Interactive Chat & Regular-vs-PreGate Comparator")
     parser.add_argument("--model", type=str, default="auto", choices=["auto", "base", "instruct"], help="Model variant")
     parser.add_argument("--k", type=int, default=16, help="Hot VRAM cache slots per layer (e.g., 8, 12, 16, 24)")
-    parser.add_argument("--max-new-tokens", type=int, default=768, help="Max tokens per reply")
+    parser.add_argument("--max-new-tokens", type=int, default=2048, help="Max tokens per reply")
     parser.add_argument("--temp", type=float, default=0.2, help="Sampling temperature (0 = greedy)")
     parser.add_argument("--raw", action="store_true", help="Use raw prompt completion instead of User/Assistant wrapper")
     parser.add_argument("--compare", action="store_true", help="Run Regular OLMoE vs. PreGate comparison on a prompt")
