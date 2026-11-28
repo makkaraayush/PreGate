@@ -199,26 +199,40 @@ def format_chat_prompt(
     raw_mode: bool,
     tokenizer: Any = None,
     model_key: str = "base",
+    max_prompt_tokens: int = 1800,
 ) -> str:
     if raw_mode:
         return user_msg
     now_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
     if model_key == "instruct" and tokenizer is not None and getattr(tokenizer, "chat_template", None):
-        messages: list[dict[str, str]] = [
-            {
-                "role": "system",
-                "content": (
-                    f"Current local date and time: {now_str}. "
-                    "You are PreGate Assistant running on AllenAI's OLMoE-1B-7B-Instruct model via predictive MoE offloading. "
-                    "Reply in 1-2 short sentences for greetings or simple factual questions, and give complete structured answers only when asked for code or detail."
-                ),
-            }
-        ]
-        for u, a in history[-6:]:
-            messages.append({"role": "user", "content": u})
-            messages.append({"role": "assistant", "content": a})
-        messages.append({"role": "user", "content": user_msg})
-        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        sys_msg = {
+            "role": "system",
+            "content": (
+                f"Current local date and time: {now_str}. "
+                "You are PreGate Assistant running on AllenAI's OLMoE-1B-7B-Instruct model via predictive MoE offloading. "
+                "Reply concisely for greetings or simple factual questions, and give complete structured answers when asked for code or detail."
+            ),
+        }
+        # Trim oldest turns so total prompt stays <= max_prompt_tokens (well inside 4096 RoPE limit)
+        selected: list[tuple[str, str]] = []
+        for u, a in reversed(history[-6:]):
+            candidate = [(u, a)] + selected
+            msgs = [sys_msg]
+            for hu, ha in candidate:
+                msgs.append({"role": "user", "content": hu})
+                msgs.append({"role": "assistant", "content": ha})
+            msgs.append({"role": "user", "content": user_msg})
+            rendered = tokenizer.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+            if len(tokenizer.encode(rendered, add_special_tokens=False)) <= max_prompt_tokens:
+                selected = candidate
+            else:
+                break
+        final_msgs = [sys_msg]
+        for hu, ha in selected:
+            final_msgs.append({"role": "user", "content": hu})
+            final_msgs.append({"role": "assistant", "content": ha})
+        final_msgs.append({"role": "user", "content": user_msg})
+        return tokenizer.apply_chat_template(final_msgs, tokenize=False, add_generation_prompt=True)
 
     parts = [
         f"Context: Today is {now_str}. Your name is PreGate Assistant (powered by OLMoE-1B-7B).\n"
@@ -232,7 +246,7 @@ def format_chat_prompt(
 
 
 class TailStopCriteria(StoppingCriteria):
-    """Stops base-model generation cleanly on speaker turns or paragraph breaks when concise."""
+    """Stops generation cleanly on speaker turns, whitespace sinks, or blank lines when concise."""
 
     def __init__(
         self,
@@ -253,7 +267,11 @@ class TailStopCriteria(StoppingCriteria):
         gen_ids = input_ids[0, self.prompt_len :]
         if gen_ids.numel() < 3:
             return False
-        tail_text = self.tokenizer.decode(gen_ids[-12:], skip_special_tokens=True)
+        tail_text = self.tokenizer.decode(gen_ids[-16:], skip_special_tokens=True)
+        # Always halt degenerate newline flooding ("\n\n\n\n") in any mode
+        if "\n\n\n\n" in tail_text:
+            self.matched_marker = "\n\n\n\n"
+            return True
         for marker in self.stop_markers:
             if marker in tail_text:
                 self.matched_marker = marker
@@ -554,13 +572,16 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         )
         detailed = True if model_key == "instruct" else wants_detailed_reply(user_input)
         effective_max = args.max_new_tokens if detailed else min(args.max_new_tokens, 96)
+        max_ctx = getattr(model.config, "max_position_embeddings", 4096)
+        safe_max_new = max(64, min(effective_max, max_ctx - prompt_len - 16))
+        stop_markers = ["<|user|>", "<|system|>"] if model_key == "instruct" else STOP_MARKERS
         stop_crit = (
             StoppingCriteriaList(
                 [
                     TailStopCriteria(
                         tokenizer,
                         prompt_len,
-                        STOP_MARKERS,
+                        stop_markers,
                         stop_on_blank_line=(not detailed and model_key != "instruct"),
                     )
                 ]
@@ -572,10 +593,10 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         gen_kwargs: dict[str, Any] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
-            "max_new_tokens": effective_max,
+            "max_new_tokens": safe_max_new,
             "pad_token_id": tokenizer.eos_token_id,
-            "repetition_penalty": 1.05 if model_key == "instruct" else 1.08,
-            "no_repeat_ngram_size": 0 if model_key == "instruct" else 6,
+            "repetition_penalty": 1.10 if model_key == "instruct" else 1.08,
+            "no_repeat_ngram_size": 8 if model_key == "instruct" else 6,
             "streamer": streamer,
             "stopping_criteria": stop_crit,
         }

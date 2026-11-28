@@ -1182,13 +1182,16 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         )
                         detailed = True if state.model_key == "instruct" else chat_mod.wants_detailed_reply(user_msg)
                         effective_max = max_tok if detailed else min(max_tok, 96)
+                        max_ctx = getattr(state.model.config, "max_position_embeddings", 4096)
+                        safe_max_new = max(64, min(effective_max, max_ctx - prompt_len - 16))
+                        stop_markers = ["<|user|>", "<|system|>"] if state.model_key == "instruct" else chat_mod.STOP_MARKERS
                         stop_crit = (
                             StoppingCriteriaList(
                                 [
                                     chat_mod.TailStopCriteria(
                                         state.tokenizer,
                                         prompt_len,
-                                        chat_mod.STOP_MARKERS,
+                                        stop_markers,
                                         stop_on_blank_line=(not detailed and state.model_key != "instruct"),
                                     )
                                 ]
@@ -1199,10 +1202,10 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         gen_kwargs: dict[str, Any] = {
                             "input_ids": input_ids,
                             "attention_mask": attention_mask,
-                            "max_new_tokens": effective_max,
+                            "max_new_tokens": safe_max_new,
                             "pad_token_id": state.tokenizer.eos_token_id,
-                            "repetition_penalty": 1.05 if state.model_key == "instruct" else 1.08,
-                            "no_repeat_ngram_size": 0 if state.model_key == "instruct" else 6,
+                            "repetition_penalty": 1.10 if state.model_key == "instruct" else 1.08,
+                            "no_repeat_ngram_size": 8 if state.model_key == "instruct" else 6,
                             "streamer": streamer,
                             "stopping_criteria": stop_crit,
                         }
@@ -1229,7 +1232,7 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                         active_markers = (
                             []
                             if raw_mode
-                            else (["<|user|>", "<|system|>"] if state.model_key == "instruct" else list(chat_mod.STOP_MARKERS) + ([] if detailed else ["\n\n"]))
+                            else (["\n\n\n\n", "<|user|>", "<|system|>"] if state.model_key == "instruct" else ["\n\n\n\n"] + list(chat_mod.STOP_MARKERS) + ([] if detailed else ["\n\n"]))
                         )
                         for chunk in streamer:
                             if not chunk or stop_hit:
