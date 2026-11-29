@@ -209,8 +209,9 @@ def format_chat_prompt(
             "role": "system",
             "content": (
                 f"Current local date and time: {now_str}. "
-                "You are PreGate Assistant running on AllenAI's OLMoE-1B-7B-Instruct model via predictive MoE offloading. "
-                "Reply concisely for greetings or simple factual questions, and give complete structured answers when asked for code or detail."
+                "You are a helpful, accurate AI assistant. "
+                "Give direct, concise answers for simple facts, check step-by-step math carefully, "
+                "and follow any user formatting or persona constraints strictly."
             ),
         }
         # Trim oldest turns so total prompt stays <= max_prompt_tokens (well inside 4096 RoPE limit)
