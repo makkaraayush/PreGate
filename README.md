@@ -9,8 +9,8 @@
 
 ### Headline Telemetry (RTX 5080 16 GB + Ryzen 7 9800X3D)
 
-* **55.4% Peak VRAM Reduction (at `K=16`):** Reduces peak reserved VRAM from `14.41 GiB` (`14,754 MiB`) down to `6.43 GiB` (`6,582 MiB`), freeing `7.98 GiB` of GDDR7 headroom for KV caches (`5.30 GiB` reserved at `K=8`, a `63.2%` reduction).
-* **98.5% Async Prefetch DMA Overlap:** Masks `2,114.02 ms` of scheduled H2D expert transfers on a dedicated CUDA `prefetch_stream` behind GPU compute, leaving only `31.09 ms` of exposed `wait_event` synchronization stall across 320 generated tokens.
+* **55.4% Peak VRAM Reduction (at `K=16`):** Reduces peak reserved VRAM from `14.41 GiB` (`14,754 MiB`) down to `6.43 GiB` (`6,582 MiB`), freeing `7.98 GiB` of GDDR7 headroom for KV caches (`5.30 GiB` reserved at `K=8`, a `63.2%` reduction; `6.69 GiB` max across the 105-prompt Instruct benchmark).
+* **98.53% – 99.65% Async Prefetch DMA Overlap:** Masks scheduled H2D expert transfers on a dedicated CUDA `prefetch_stream` behind GPU compute — achieving `99.65%` overlap across `47,612` generated tokens in the 105-prompt Instruct evaluation (`424,474.2 ms` scheduled DMA vs. only `1,490.54 ms` exposed `wait_event` stall; matching live UI telemetry) and `98.53%` (`2,114.02 ms` DMA vs. `31.09 ms` wait) across the short `320`-token Stage 4 `K=16` base-model ablation (`99.08%` at `K=8`).
 * **68.9% Exposed PCIe Stall Reduction:** Cuts total exposed PCIe stall from `24.34 ms/tok` under synchronous on-demand offloading down to `7.56 ms/tok` at `K=16` (`5.59 ms/tok` at `K=24`).
 * **85.30% Decode Cache Hit Rate (`90.77%` at `K=24`):** Layer 3 `ScoutNet` (`79.90 us` CUDA kernel latency) plus conditional Layer 11 `DriftGuard` recovery raise end-to-end `L13-L15` deep-layer hit rates from `67.94%` (static popularity cache) and `81.52%` (`ScoutNet` alone) up to `84.58%`.
 
@@ -59,26 +59,39 @@ Measured directly between DDR5 system RAM and RTX 5080 GDDR7 over the active PCI
 
 ### Table 1: 4-Way Architectural Ablation (`K = 16` Slots/Layer) vs. Resident Baseline
 
-| Configuration | Peak VRAM (GiB) | Overall Decode Hit Rate (%) | Deep Layer L13-L15 Hit Rate (%) | Exposed PCIe Stall (ms/tok) | Throughput (tok/s) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Unmodified OLMoE (Resident VRAM)* | 14.41 | N/A (100% resident) | N/A (100% resident) | 0.00 | 58.66 |
-| Naive Sync Offload | 6.43 | 0.00% | 0.00% | 24.34 | 23.93 |
-| Static Popularity Cache | 6.43 | 67.40% | 67.94% | 9.15 | 30.02 |
-| PreGate (ScoutNet Only) | 6.43 | 84.54% | 81.52% | 7.81 | 29.03 |
-| PreGate (Full Triple-AI) | 6.43 | 85.30% | 84.58% | 7.56 | 28.71 |
+| Configuration | Peak VRAM (GiB) | Overall Decode Hit Rate (%) | Deep Layer L13-L15 Hit Rate (%) | Async DMA Overlap (%) | Exposed PCIe Stall (ms/tok) | Throughput (tok/s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Unmodified OLMoE (Resident VRAM)* | 14.41 | N/A (100% resident) | N/A (100% resident) | N/A (no offload) | 0.00 | 58.66 |
+| Naive Sync Offload | 6.43 | 0.00% | 0.00% | N/A (0% async) | 24.34 | 23.93 |
+| Static Popularity Cache | 6.43 | 67.40% | 67.94% | N/A (0% async) | 9.15 | 30.02 |
+| PreGate (ScoutNet Only) | 6.43 | 84.54% | 81.52% | 98.36% | 7.81 | 29.03 |
+| PreGate (Full Triple-AI) | 6.43 | 85.30% | 84.58% | 98.53% | 7.56 | 28.71 |
 
 *\*Reference compute ceiling with all 64 experts per layer resident in VRAM (no offloading).*
 
-*Key Systems Finding:* Lookahead prefetching consistently improves cache hit rates (`+17.90` percentage points over `Static Popularity Cache` overall; `+3.06` percentage points in `L13-L15` from `DriftGuard` over `ScoutNet` alone) and drops exposed PCIe wire stalls from `24.34 ms/tok` (`Naive Sync`) and `9.15 ms/tok` (`Static Popularity`) down to `7.56 ms/tok` (of which only `31.09 ms` total / `0.097 ms/tok` is stream wait stall, with the remainder from synchronous unpredicted cache misses). On this native PCIe Gen 5 x16 testbed (`44.73 GB/s` pinned), however, Python-level WDDM host-device synchronization (`top_k.cpu()` in `ScoutNet` and `cos_sim.item()` in `DriftGuard`) adds roughly `2-3 ms/tok` of host launch latency, allowing `Static Popularity Cache` (`30.02 tok/s`) to retain a narrow end-to-end throughput edge over `Full Triple-AI` (`28.71 tok/s`) at `K=16` while `PreGate` achieves lower wire stall (`7.56` vs. `9.15 ms/tok`).
+*Key Systems Finding:* Lookahead prefetching consistently improves cache hit rates (`+17.90` percentage points over `Static Popularity Cache` overall; `+3.06` percentage points in `L13-L15` from `DriftGuard` over `ScoutNet` alone) and drops exposed PCIe wire stalls from `24.34 ms/tok` (`Naive Sync`) and `9.15 ms/tok` (`Static Popularity`) down to `7.56 ms/tok` (of which only `31.09 ms` total / `0.097 ms/tok` is stream wait stall, hiding `98.53%` of scheduled H2D DMA in short 64-token bursts and `99.65%` over full multi-hundred-token generations, with the remainder from synchronous unpredicted cache misses). On this native PCIe Gen 5 x16 testbed (`44.73 GB/s` pinned), however, Python-level WDDM host-device synchronization (`top_k.cpu()` in `ScoutNet` and `cos_sim.item()` in `DriftGuard`) adds roughly `2-3 ms/tok` of host launch latency, allowing `Static Popularity Cache` (`30.02 tok/s`) to retain a narrow end-to-end throughput edge over `Full Triple-AI` (`28.71 tok/s`) at `K=16` while `PreGate` achieves lower wire stall (`7.56` vs. `9.15 ms/tok`).
 
 ### Table 2: VRAM-Throughput Pareto Sweep (`Full Triple-AI`)
 
-| Cache Slots / Layer (K) | Peak VRAM Alloc (GiB) | Peak VRAM Reserved (GiB) | Overall Decode Hit Rate (%) | Deep Layer L13-L15 Hit Rate (%) | Exposed PCIe Stall (ms/tok) | Throughput (tok/s) |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 8 | 5.16 | 5.30 | 69.76% | 68.21% | 13.44 | 24.80 |
-| 12 | 5.72 | 5.87 | 80.21% | 78.97% | 10.14 | 27.30 |
-| 16 | 6.28 | 6.43 | 85.30% | 84.58% | 7.56 | 28.71 |
-| 24 | 7.41 | 7.55 | 90.77% | 90.50% | 5.59 | 33.66 |
+| Cache Slots / Layer (K) | Peak VRAM Alloc (GiB) | Peak VRAM Reserved (GiB) | Overall Decode Hit Rate (%) | Deep Layer L13-L15 Hit Rate (%) | Async DMA Overlap (%) | Exposed PCIe Stall (ms/tok) | Throughput (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 5.16 | 5.30 | 69.76% | 68.21% | 99.08% | 13.44 | 24.80 |
+| 12 | 5.72 | 5.87 | 80.21% | 78.97% | 98.78% | 10.14 | 27.30 |
+| 16 | 6.28 | 6.43 | 85.30% | 84.58% | 98.53% | 7.56 | 28.71 |
+| 24 | 7.41 | 7.55 | 90.77% | 90.50% | 98.05% | 5.59 | 33.66 |
+
+### Table 3: 105-Prompt Multi-Domain Instruct Evaluation (`OLMoE-1B-7B-0924-Instruct`, `K = 16`)
+
+Across 105 standalone prompts spanning 10 domains (`47,612` total tokens generated via [`scripts/07_eval_105.py`](scripts/07_eval_105.py); full breakdown in [`results/eval_105_report.md`](results/eval_105_report.md)), PreGate completes every generation with `0` runtime anomalies (`empty_reply`, `whitespace_flood`, `role_leak`, `line_repeat_loop`, or `hit_max_tokens`):
+
+| Metric | Value | Notes |
+| :--- | ---: | :--- |
+| Prompts / Generated Tokens | `105 / 47,612` | `1,662.4s` total wall time (`1,660.27s` active decode) |
+| Mean Decode Throughput | `28.68 tok/s` | Peak domain throughput `31.20 tok/s` (Mathematics) |
+| Mean Decode Cache Hit Rate (`L4-L15`) | `84.02%` | Domain range `81.09%` (Law) to `87.35%` (Mathematics) |
+| Mean Deep-Layer Hit Rate (`L13-L15`) | `81.72%` | Domain range `77.91%` to `85.94%` |
+| Aggregate Async Prefetch DMA Overlap | `99.65%` | `424,474.2 ms` scheduled DMA vs. `1,490.54 ms` exposed wait (`99.44%–99.76%` per prompt) |
+| Max Peak Reserved VRAM | `6.69 GiB` | Mean `6.61 GiB` across long multi-turn contexts |
 
 ---
 
@@ -142,6 +155,9 @@ python scripts/05_chat.py --compare --k 16 --prompt "Explain asynchronous CUDA s
 # Stage 6: Launch local Web UI (streaming chat, model switcher, live telemetry, and comparison)
 python scripts/06_ui.py --model auto --port 7860 --k 16
 # Or double-click launch_ui.bat on Windows (optional arg: launch_ui.bat 24)
+
+# Stage 7: Run 105-prompt multi-domain Instruct routing & telemetry benchmark
+python scripts/07_eval_105.py --k 16
 ```
 
 ### Repository Structure
@@ -154,9 +170,12 @@ PreGate/
 │   ├── 03_async_engine.py
 │   ├── 04_benchmark.py
 │   ├── 05_chat.py
-│   └── 06_ui.py
+│   ├── 06_ui.py
+│   └── 07_eval_105.py
 ├── results/
-│   └── benchmark_results.json
+│   ├── benchmark_results.json
+│   ├── eval_105_report.md
+│   └── eval_105_results.json
 ├── assets/
 │   ├── pregate_benchmark_results.png
 │   └── scout_training_metrics.png
@@ -176,8 +195,11 @@ PreGate/
 | `scripts/04_benchmark.py` | Subprocess-isolated PCIe bandwidth probe, 4-way architectural ablation (`K=16`), and Pareto frontier sweep (`K=8..24`). |
 | `scripts/05_chat.py` | Interactive streaming chat CLI with live VRAM/RAM/expert telemetry and Regular-vs-PreGate `--compare` runner. |
 | `scripts/06_ui.py` | Local Web UI (`http://127.0.0.1:7860`) with SSE chat streaming, live memory/cache/expert sidebar, and side-by-side comparator. |
+| `scripts/07_eval_105.py` | 105-prompt multi-domain Instruct benchmark measuring throughput, cache hit rates, async DMA overlap, anomaly checks, and domain routing cosine similarity. |
 | `launch_ui.bat` | One-click Windows launcher that opens `http://127.0.0.1:7860` and starts `scripts/06_ui.py`. |
-| `results/benchmark_results.json` | Raw machine-readable benchmark telemetry backing Tables 1 and 2. |
+| `results/benchmark_results.json` | Raw machine-readable Stage 4 benchmark telemetry backing Tables 1 and 2. |
+| `results/eval_105_report.md` | Per-domain performance, cosine similarity, and audit findings from the 105-prompt Instruct benchmark (Table 3). |
+| `results/eval_105_results.json` | Raw machine-readable telemetry and outputs for all 105 Instruct prompts. |
 | `assets/pregate_benchmark_results.png` | 2x2 MLSys summary figure (ablation throughput, per-layer hit rate, Pareto frontier, latency breakdown). |
 | `assets/scout_training_metrics.png` | Stage 2 `ScoutNet` convergence, Recall@K evaluation, and per-layer decay curves. |
 | `requirements.txt` | Python package dependencies. |

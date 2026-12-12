@@ -8,6 +8,7 @@ Evaluated across all 105 categorized prompts (`scripts/07_eval_105.py`) on **OLM
 * **Mean Decode Throughput:** `28.68 tok/s`
 * **Mean Decode Cache Hit Rate (`L4-L15`):** `84.02%`
 * **Mean Deep-Layer Hit Rate (`L13-L15`):** `81.72%`
+* **Aggregate Async Prefetch DMA Overlap:** `99.65%` (`424,474.2 ms` scheduled async H2D DMA transfers vs. `1,490.54 ms` exposed `wait_event` stall; per-prompt mean `99.65%`, range `99.44%–99.76%`)
 * **Max Peak Reserved VRAM:** `6.69 GiB` (vs. `14.41 GiB` unmodified resident baseline)
 * **Runtime Anomalies (`empty_reply`, `whitespace_flood`, `role_leak`, `line_repeat_loop`, `hit_max_tokens`):** `0` across all 105 prompts
 
@@ -15,18 +16,18 @@ Evaluated across all 105 categorized prompts (`scripts/07_eval_105.py`) on **OLM
 
 ## Per-Domain Performance & Expert Specialization
 
-| Domain | Mean Tokens | Throughput (tok/s) | Decode Hit (%) | L13-L15 Hit (%) | Top Activated Experts (`L4-L15`) |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| CS & Software | 420.9 | 30.30 | 85.75% | 84.03% | `E6, E17, E2, E42, E8` |
-| Mathematics | 489.5 | 31.20 | 87.35% | 85.94% | `E17, E2, E5, E52, E6` |
-| Physics & Eng | 391.9 | 29.90 | 86.58% | 84.32% | `E17, E5, E38, E57, E2` |
-| Bio & Medicine | 413.6 | 28.16 | 84.75% | 83.04% | `E38, E48, E35, E34, E20` |
-| Econ & Finance | 449.4 | 28.13 | 83.75% | 80.84% | `E5, E17, E57, E46, E43` |
-| Law & Philosophy | 511.2 | 27.51 | 81.09% | 77.91% | `E18, E46, E49, E37, E0` |
-| History & Humanities | 419.2 | 27.95 | 82.79% | 80.36% | `E18, E0, E49, E37, E44` |
-| Creative Writing | 401.6 | 26.77 | 81.16% | 78.55% | `E21, E14, E25, E48, E60` |
-| Practical & Planning | 559.8 | 27.43 | 82.73% | 80.49% | `E48, E9, E52, E25, E32` |
-| Synthesis & Traps | 469.4 | 29.73 | 84.16% | 81.71% | `E17, E5, E38, E36, E18` |
+| Domain | Mean Tokens | Throughput (tok/s) | Decode Hit (%) | L13-L15 Hit (%) | Async DMA Overlap (%) | Top Activated Experts (`L4-L15`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| CS & Software | 420.9 | 30.30 | 85.75% | 84.03% | 99.59% | `E6, E17, E2, E42, E8` |
+| Mathematics | 489.5 | 31.20 | 87.35% | 85.94% | 99.55% | `E17, E2, E5, E52, E6` |
+| Physics & Eng | 391.9 | 29.90 | 86.58% | 84.32% | 99.62% | `E17, E5, E38, E57, E2` |
+| Bio & Medicine | 413.6 | 28.16 | 84.75% | 83.04% | 99.68% | `E38, E48, E35, E34, E20` |
+| Econ & Finance | 449.4 | 28.13 | 83.75% | 80.84% | 99.62% | `E5, E17, E57, E46, E43` |
+| Law & Philosophy | 511.2 | 27.51 | 81.09% | 77.91% | 99.66% | `E18, E46, E49, E37, E0` |
+| History & Humanities | 419.2 | 27.95 | 82.79% | 80.36% | 99.69% | `E18, E0, E49, E37, E44` |
+| Creative Writing | 401.6 | 26.77 | 81.16% | 78.55% | 99.70% | `E21, E14, E25, E48, E60` |
+| Practical & Planning | 559.8 | 27.43 | 82.73% | 80.49% | 99.69% | `E48, E9, E52, E25, E32` |
+| Synthesis & Traps | 469.4 | 29.73 | 84.16% | 81.71% | 99.63% | `E17, E5, E38, E36, E18` |
 
 ---
 

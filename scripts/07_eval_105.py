@@ -373,6 +373,14 @@ def main() -> None:
         for d1 in domains
     }
 
+    total_dma = sum(r["dma_ms"] for r in records)
+    total_wait = sum(r["wait_ms"] for r in records)
+    avg_dma_overlap_pct = (
+        round(100.0 * max(0.0, total_dma - total_wait) / total_dma, 2)
+        if total_dma > 0
+        else 100.0
+    )
+
     summary = {
         "model_key": mkey,
         "model_id": eng.MODEL_ID,
@@ -383,6 +391,9 @@ def main() -> None:
         "avg_tok_s": round(sum(r["gen_tokens"] for r in records) / max(1e-6, sum(r["elapsed_sec"] for r in records)), 2),
         "avg_decode_hit_pct": round(sum(r["decode_hit_pct"] for r in records) / len(records), 2),
         "avg_deep_hit_pct": round(sum(r["deep_hit_pct"] for r in records) / len(records), 2),
+        "avg_dma_overlap_pct": avg_dma_overlap_pct,
+        "total_dma_ms": round(total_dma, 1),
+        "total_wait_ms": round(total_wait, 2),
         "max_peak_res_gib": max(r["peak_res_gib"] for r in records),
         "anomaly_counts": dict(Counter(f for r in records for f in r["anomalies"])),
         "flagged_ids": [r["id"] for r in records if r["anomalies"]],
