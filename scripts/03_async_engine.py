@@ -89,6 +89,7 @@ DRIFT_TARGET_LAYERS = [13, 14, 15]     # Last 3 layers refined at Layer 11
 NUM_EXPERTS = 64
 TOP_K_ACTIVE = 8
 CACHE_SLOTS_PER_LAYER = 16
+PREFETCH_HORIZON = 2
 PREFETCH_MAX_K = 8
 PREFETCH_PROB_THRESH = 0.45
 MAX_NEW_TOKENS = 64
@@ -192,10 +193,11 @@ class PinnedExpertPool:
 
 class LayerSlotCache:
     """
-    Fixed-capacity GPU expert cache for a single offloaded layer with O(1) lookup
-    and LRU eviction. Stores separate contiguous [K, 2*inter, hidden] and
-    [K, hidden, inter] VRAM buffers so decode executes via batched_mm (torch.bmm)
-    and prefill executes via F.grouped_mm cleanly.
+    Fixed-capacity GPU expert cache using 2-tier Segmented LRU (SLRU) + O(1) lookup.
+    Splits K slots between a hit-promoted `protected_lru` hot spine (never evicted by
+    speculative prefetches) and a `probation_lru` dynamic window for new arrivals.
+    Stores separate contiguous [K, 2*inter, hidden] and [K, hidden, inter] VRAM
+    buffers so decode runs via batched_mm (torch.bmm) and prefill via F.grouped_mm.
     """
 
     def __init__(
@@ -212,11 +214,14 @@ class LayerSlotCache:
         self.hidden_dim = hidden_dim
         self.intermediate_dim = intermediate_dim
         self.device = device
+        self.protected_cap = max(1, capacity // 2) if capacity >= 4 else 0
         self.gate_up_buf = torch.empty((capacity, 2 * intermediate_dim, hidden_dim), device=device, dtype=dtype)
         self.down_buf = torch.empty((capacity, hidden_dim, intermediate_dim), device=device, dtype=dtype)
 
-        # Maps expert_id -> vram_slot_idx in insertion/recency order (oldest first for LRU)
+        # Master map expert_id -> slot_idx; recency maintained across SLRU segments
         self.expert_to_slot: OrderedDict[int, int] = OrderedDict()
+        self.protected_lru: OrderedDict[int, int] = OrderedDict()
+        self.probation_lru: OrderedDict[int, int] = OrderedDict()
         self.free_slots: list[int] = list(range(capacity - 1, -1, -1))
 
     @property
@@ -228,6 +233,8 @@ class LayerSlotCache:
 
     def reset(self) -> None:
         self.expert_to_slot.clear()
+        self.protected_lru.clear()
+        self.probation_lru.clear()
         self.free_slots = list(range(self.capacity - 1, -1, -1))
 
     def get_slot_weights(self, slot: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -236,9 +243,31 @@ class LayerSlotCache:
     def contains(self, expert_id: int) -> bool:
         return expert_id in self.expert_to_slot
 
-    def get_slot(self, expert_id: int) -> int:
+    def touch_probation(self, expert_id: int) -> int:
+        """Refresh recency without promoting speculative hits into the protected hot spine."""
+        slot = self.expert_to_slot[expert_id]
         self.expert_to_slot.move_to_end(expert_id)
-        return self.expert_to_slot[expert_id]
+        if expert_id in self.protected_lru:
+            self.protected_lru.move_to_end(expert_id)
+        elif expert_id in self.probation_lru:
+            self.probation_lru.move_to_end(expert_id)
+        return slot
+
+    def get_slot(self, expert_id: int, promote: bool = True) -> int:
+        slot = self.expert_to_slot[expert_id]
+        self.expert_to_slot.move_to_end(expert_id)
+        if expert_id in self.protected_lru:
+            self.protected_lru.move_to_end(expert_id)
+        elif expert_id in self.probation_lru:
+            if promote and self.protected_cap > 0:
+                self.probation_lru.pop(expert_id)
+                self.protected_lru[expert_id] = slot
+                while len(self.protected_lru) > self.protected_cap:
+                    demoted_id, demoted_slot = self.protected_lru.popitem(last=False)
+                    self.probation_lru[demoted_id] = demoted_slot
+            else:
+                self.probation_lru.move_to_end(expert_id)
+        return slot
 
     def _copy_expert_into_slot(
         self,
@@ -254,27 +283,56 @@ class LayerSlotCache:
             self.gate_up_buf[slot].copy_(src_gu, non_blocking=True)
             self.down_buf[slot].copy_(src_dn, non_blocking=True)
 
-    def _allocate_or_evict_slot(self, expert_id: int, protected: set[int] | None = None) -> int:
+    def _allocate_or_evict_slot(
+        self,
+        expert_id: int,
+        protected: set[int] | None = None,
+        is_speculative: bool = False,
+        promote_new: bool = False,
+    ) -> int:
         if expert_id in self.expert_to_slot:
-            self.expert_to_slot.move_to_end(expert_id)
-            return self.expert_to_slot[expert_id]
+            return self.touch_probation(expert_id) if is_speculative else self.get_slot(expert_id)
 
         if self.free_slots:
+            if not self.expert_to_slot and (self.protected_lru or self.probation_lru):
+                self.protected_lru.clear()
+                self.probation_lru.clear()
             slot = self.free_slots.pop()
             self.expert_to_slot[expert_id] = slot
+            if promote_new and self.protected_cap > len(self.protected_lru):
+                self.protected_lru[expert_id] = slot
+            else:
+                self.probation_lru[expert_id] = slot
             return slot
 
         protected_set = protected or set()
         evict_id: int | None = None
-        for candidate_id in self.expert_to_slot:
+        evict_from_protected = False
+        for candidate_id in self.probation_lru:
             if candidate_id not in protected_set:
                 evict_id = candidate_id
                 break
         if evict_id is None:
-            evict_id = next(iter(self.expert_to_slot))
+            if is_speculative:
+                # Never allow speculative prefetching to evict a promoted hot spine expert
+                return -1
+            for candidate_id in self.protected_lru:
+                if candidate_id not in protected_set:
+                    evict_id = candidate_id
+                    evict_from_protected = True
+                    break
+        if evict_id is None:
+            evict_id = next(iter(self.probation_lru or self.expert_to_slot))
+            evict_from_protected = evict_id in self.protected_lru
 
         slot = self.expert_to_slot.pop(evict_id)
+        if evict_from_protected:
+            self.protected_lru.pop(evict_id, None)
+        else:
+            self.probation_lru.pop(evict_id, None)
+
         self.expert_to_slot[expert_id] = slot
+        self.probation_lru[expert_id] = slot
         return slot
 
     def ensure_expert(
@@ -285,10 +343,9 @@ class LayerSlotCache:
         protected: set[int] | None = None,
     ) -> tuple[int, bool]:
         if expert_id in self.expert_to_slot:
-            self.expert_to_slot.move_to_end(expert_id)
-            return self.expert_to_slot[expert_id], True
+            return self.get_slot(expert_id), True
 
-        slot = self._allocate_or_evict_slot(expert_id, protected=protected)
+        slot = self._allocate_or_evict_slot(expert_id, protected=protected, is_speculative=False)
         self._copy_expert_into_slot(slot, expert_id, pinned_pool, stream)
         return slot, False
 
@@ -300,23 +357,24 @@ class LayerSlotCache:
         stream: torch.cuda.Stream,
     ) -> int:
         if expert_id in self.expert_to_slot:
-            self.expert_to_slot.move_to_end(expert_id)
-            return self.expert_to_slot[expert_id]
+            return self.get_slot(expert_id, promote=False)
 
         if self.free_slots:
             slot = self.free_slots.pop()
             self.expert_to_slot[expert_id] = slot
+            self.probation_lru[expert_id] = slot
         else:
             next_use = {}
             for pos, future_eid in enumerate(future_experts):
                 if future_eid not in next_use:
                     next_use[future_eid] = pos
-            evict_id = max(
-                self.expert_to_slot.keys(),
-                key=lambda cid: next_use.get(cid, float("inf")),
-            )
+            candidates = list(self.probation_lru.keys()) if self.probation_lru else list(self.expert_to_slot.keys())
+            evict_id = max(candidates, key=lambda cid: next_use.get(cid, float("inf")))
             slot = self.expert_to_slot.pop(evict_id)
+            self.probation_lru.pop(evict_id, None)
+            self.protected_lru.pop(evict_id, None)
             self.expert_to_slot[expert_id] = slot
+            self.probation_lru[expert_id] = slot
 
         self._copy_expert_into_slot(slot, expert_id, pinned_pool, stream)
         return slot
@@ -350,6 +408,7 @@ class VRAMExpertCache:
         expert_ids: list[int],
         pinned_pool: PinnedExpertPool,
         stream: torch.cuda.Stream,
+        speculative: bool = False,
     ) -> int:
         cache = self.caches[layer_idx]
         target_ids = expert_ids[: self.capacity]
@@ -358,15 +417,27 @@ class VRAMExpertCache:
         misses: list[int] = []
         for eid in target_ids:
             if cache.contains(eid):
-                cache.get_slot(eid)
+                if speculative:
+                    cache.touch_probation(eid)
+                else:
+                    cache.get_slot(eid, promote=True)
             else:
                 misses.append(eid)
 
+        copied = 0
         for eid in misses:
-            slot = cache._allocate_or_evict_slot(eid, protected=protected)
+            slot = cache._allocate_or_evict_slot(
+                eid,
+                protected=protected,
+                is_speculative=speculative,
+                promote_new=(not speculative),
+            )
+            if slot < 0:
+                break
             cache._copy_expert_into_slot(slot, eid, pinned_pool, stream)
+            copied += 1
 
-        return len(misses)
+        return copied
 
 
 # ==============================================================================
@@ -476,17 +547,70 @@ class PreGateCoordinator:
         self.h3_ready_event = torch.cuda.Event(enable_timing=False)
         self.h11_ready_event = torch.cuda.Event(enable_timing=False)
 
-        # Transient per-forward-pass state linking Layer 3 -> Layer 11
+        # Transient per-forward-pass state linking Layer 3 -> Layer 11 with sliding horizon
         self.current_h3: torch.Tensor | None = None
         self.current_scout_logits: torch.Tensor | None = None
+        self.pending_candidates: dict[int, list[int]] = {}
+        self.enqueued_layers: set[int] = set()
+        self.prefetch_horizon: int = PREFETCH_HORIZON
+        self.prefetch_max_k: int = PREFETCH_MAX_K
+        self.prefetch_prob_thresh: float = PREFETCH_PROB_THRESH
         self.telemetry = RuntimeTelemetry()
 
+    def _enqueue_layer_prefetch(self, layer_idx: int, is_drift_patch: bool = False) -> None:
+        if layer_idx in self.enqueued_layers:
+            return
+        chosen = self.pending_candidates.get(layer_idx, [])
+        self.enqueued_layers.add(layer_idx)
+        rec = self.telemetry.record_cuda_timings
+        if chosen:
+            if rec:
+                dma_start, dma_end = self.telemetry.alloc_event_pair()
+                dma_start.record(self.prefetch_stream)
+            copied = self.vram_cache.prefetch_layer(
+                layer_idx, chosen, self.pinned_pool, self.prefetch_stream, speculative=True
+            )
+            if is_drift_patch:
+                self.telemetry.drift_patch_copies += copied
+            else:
+                self.telemetry.prefetched_experts_copied += copied
+            self.layer_events[layer_idx].record(self.prefetch_stream)
+            if rec:
+                dma_end.record(self.prefetch_stream)
+                self.telemetry.dma_windows.append((dma_start, dma_end))
+        else:
+            self.layer_events[layer_idx].record(self.prefetch_stream)
+
+    def schedule_prefetch_after_layer(self, current_layer: int) -> None:
+        """
+        Sliding-horizon DMA pacing: called right after Layer L queues compute so urgent
+        misses ALWAYS enter the Copy Engine ahead of future Layer L+horizon prefetches.
+        """
+        if not self.enable_scout or not self.pending_candidates:
+            return
+        next_layer = current_layer + self.prefetch_horizon
+        if next_layer not in self.vram_cache.caches:
+            return
+        # Hold L13..L15 until Layer 11 DriftGuard refines them (zero wasted re-transfers)
+        if self.enable_drift_guard and next_layer in DRIFT_TARGET_LAYERS and current_layer < 11:
+            return
+        self._enqueue_layer_prefetch(next_layer, is_drift_patch=(next_layer in DRIFT_TARGET_LAYERS and self.enable_drift_guard))
+
     def on_layer3_output(self, hidden_states: torch.Tensor) -> None:
-        """Hook on Layer 3 output: run ScoutNet and launch async prefetch for Layers 4..15."""
+        """Hook on Layer 3 output: run ScoutNet on decode tokens and pace initial horizon."""
         if not self.enable_scout:
             return
-        compute_stream = torch.cuda.current_stream(self.device)
         h3 = hidden_states.detach().reshape(-1, hidden_states.shape[-1])  # [T, 2048]
+        self.pending_candidates.clear()
+        self.enqueued_layers.clear()
+
+        # Skip speculative prefetching during prompt prefill (T > 1) to avoid cache thrash & TTFT bloat
+        if h3.shape[0] > 1:
+            self.current_h3 = None
+            self.current_scout_logits = None
+            return
+
+        compute_stream = torch.cuda.current_stream(self.device)
         self.current_h3 = h3
 
         rec = self.telemetry.record_cuda_timings
@@ -495,11 +619,12 @@ class PreGateCoordinator:
             s_evt.record(compute_stream)
 
         with torch.inference_mode():
-            scout_logits = self.scout_net(h3.float())  # [T, 12, 64]
+            scout_logits = self.scout_net(h3.float())  # [1, 12, 64]
             self.current_scout_logits = scout_logits
 
-            probs = torch.sigmoid(scout_logits[0]) if scout_logits.shape[0] == 1 else torch.sigmoid(scout_logits).max(dim=0).values
-            max_k = min(self.cache_slots, PREFETCH_MAX_K)
+            probs = torch.sigmoid(scout_logits[0])
+            # Scale candidate cap with cache capacity while keeping protected spine intact
+            max_k = min(max(2, (self.cache_slots * 3) // 4), self.prefetch_max_k)
             top_vals, top_idx = torch.topk(probs, k=max_k, dim=-1)  # [12, max_k]
 
         if rec:
@@ -507,43 +632,37 @@ class PreGateCoordinator:
             self.telemetry.scout_windows.append((s_evt, e_evt))
         self.telemetry.scout_invocations += 1
 
-        # Wait for h3 / ScoutNet on compute stream before reading indices on CPU
         vals_cpu = top_vals.cpu().tolist()
         idx_cpu = top_idx.cpu().tolist()
+        for offset, layer_idx in enumerate(OFFLOADED_LAYERS):
+            self.pending_candidates[layer_idx] = [
+                eid for prob, eid in zip(vals_cpu[offset], idx_cpu[offset]) if prob >= self.prefetch_prob_thresh
+            ]
 
-        # Enqueue confidence-gated async H2D transfers on prefetch_stream ordered Layer 4 -> Layer 15
         self.h3_ready_event.record(compute_stream)
         self.prefetch_stream.wait_event(self.h3_ready_event)
 
-        if rec:
-            dma_start, dma_end = self.telemetry.alloc_event_pair()
-            dma_start.record(self.prefetch_stream)
-
-        for offset, layer_idx in enumerate(OFFLOADED_LAYERS):
-            chosen = [eid for prob, eid in zip(vals_cpu[offset], idx_cpu[offset]) if prob >= PREFETCH_PROB_THRESH]
-            if chosen:
-                copied = self.vram_cache.prefetch_layer(
-                    layer_idx, chosen, self.pinned_pool, self.prefetch_stream
-                )
-                self.telemetry.prefetched_experts_copied += copied
-            self.layer_events[layer_idx].record(self.prefetch_stream)
-
-        if rec:
-            dma_end.record(self.prefetch_stream)
-            self.telemetry.dma_windows.append((dma_start, dma_end))
+        # Queue ONLY immediate horizon layers (e.g., L4 & L5) so single Copy Engine stays clear for demand misses
+        for layer_idx in OFFLOADED_LAYERS[: self.prefetch_horizon]:
+            self._enqueue_layer_prefetch(layer_idx, is_drift_patch=False)
 
     def on_layer11_output(self, hidden_states: torch.Tensor) -> None:
         """
         Hook on Layer 11 output (AI #3 DriftGuard):
-        Measures cosine drift between h_3 and h_11. When representation drift drops
-        below drift_threshold, runs DriftGuard and issues a confidence-gated priority
-        prefetch patch for Layers 13..15 two layers ahead of execution.
+        Measures cosine drift between h_3 and h_11. Refines Layers 13..15 candidates
+        BEFORE they enter prefetch_stream and immediately schedules L13.
         """
-        if not self.enable_drift_guard or self.current_h3 is None or self.current_scout_logits is None:
+        if self.current_h3 is None or self.current_scout_logits is None:
             return
 
         compute_stream = torch.cuda.current_stream(self.device)
         h11 = hidden_states.detach().reshape(-1, hidden_states.shape[-1])
+        if h11.shape[0] > 1:
+            return
+
+        if not self.enable_drift_guard:
+            return
+
         self.telemetry.drift_checks += 1
         rec = self.telemetry.record_cuda_timings
 
@@ -558,13 +677,14 @@ class PreGateCoordinator:
                 if rec:
                     d_end.record(compute_stream)
                     self.telemetry.drift_windows.append((d_start, d_end))
+                self._enqueue_layer_prefetch(13, is_drift_patch=False)
                 return
 
             self.telemetry.drift_triggers += 1
-            dg_logits = self.drift_guard(h11.float())  # [T, 3, 64]
+            dg_logits = self.drift_guard(h11.float())  # [1, 3, 64]
             fused_logits = 0.80 * dg_logits + 0.20 * self.current_scout_logits[:, 9:12, :]
-            probs = torch.sigmoid(fused_logits[0]) if fused_logits.shape[0] == 1 else torch.sigmoid(fused_logits).max(dim=0).values
-            max_k = min(self.cache_slots, PREFETCH_MAX_K)
+            probs = torch.sigmoid(fused_logits[0])
+            max_k = min(max(2, (self.cache_slots * 3) // 4), self.prefetch_max_k)
             top_vals, top_idx = torch.topk(probs, k=max_k, dim=-1)  # [3, max_k]
 
         if rec:
@@ -573,25 +693,14 @@ class PreGateCoordinator:
 
         vals_cpu = top_vals.cpu().tolist()
         idx_cpu = top_idx.cpu().tolist()
+        for offset, layer_idx in enumerate(DRIFT_TARGET_LAYERS):
+            self.pending_candidates[layer_idx] = [
+                eid for prob, eid in zip(vals_cpu[offset], idx_cpu[offset]) if prob >= self.prefetch_prob_thresh
+            ]
+
         self.h11_ready_event.record(compute_stream)
         self.prefetch_stream.wait_event(self.h11_ready_event)
-
-        if rec:
-            dma_start, dma_end = self.telemetry.alloc_event_pair()
-            dma_start.record(self.prefetch_stream)
-
-        for offset, layer_idx in enumerate(DRIFT_TARGET_LAYERS):
-            chosen = [eid for prob, eid in zip(vals_cpu[offset], idx_cpu[offset]) if prob >= PREFETCH_PROB_THRESH]
-            if chosen:
-                copied = self.vram_cache.prefetch_layer(
-                    layer_idx, chosen, self.pinned_pool, self.prefetch_stream
-                )
-                self.telemetry.drift_patch_copies += copied
-            self.layer_events[layer_idx].record(self.prefetch_stream)
-
-        if rec:
-            dma_end.record(self.prefetch_stream)
-            self.telemetry.dma_windows.append((dma_start, dma_end))
+        self._enqueue_layer_prefetch(13, is_drift_patch=True)
 
 
 # ==============================================================================
@@ -643,8 +752,8 @@ class PreGateExpertsModule(nn.Module):
         tel = self.coordinator.telemetry
         rec = tel.record_cuda_timings
 
-        # Wait only for THIS layer's async DMA event if Scout prefetch is enabled
-        if self.coordinator.enable_scout:
+        # Wait only for THIS layer's async DMA event if Scout prefetch actually scheduled this layer
+        if self.coordinator.enable_scout and self.layer_idx in self.coordinator.enqueued_layers:
             if rec:
                 w_start, w_end = tel.alloc_event_pair()
                 w_start.record(compute_stream)
@@ -666,7 +775,7 @@ class PreGateExpertsModule(nn.Module):
             idx_list = top_k_index[0].tolist()
             protected = set(idx_list)
 
-            # Single-pass hit check + LRU touch before handling any misses
+            # Single-pass hit check + SLRU touch before handling any misses
             misses: list[int] = []
             for eid in idx_list:
                 tel.total_expert_lookups += 1
@@ -704,7 +813,10 @@ class PreGateExpertsModule(nn.Module):
             dn_sel = cache.down_buf[slot_ids_t]
             out = torch.bmm(dn_sel, mid.unsqueeze(-1)).squeeze(-1)
             weighted = out * top_k_weights.reshape(-1, 1)
-            return weighted.view(1, num_top_k, hidden_dim).sum(dim=1).to(hidden_states.dtype)
+            out_final = weighted.view(1, num_top_k, hidden_dim).sum(dim=1).to(hidden_states.dtype)
+            # Queue L+horizon speculative prefetch AFTER L's urgent misses & compute
+            self.coordinator.schedule_prefetch_after_layer(self.layer_idx)
+            return out_final
 
         # Prefill path (num_tokens > 1): up to 64 experts may be hit
         with torch.no_grad():
