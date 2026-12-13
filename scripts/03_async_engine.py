@@ -92,6 +92,8 @@ CACHE_SLOTS_PER_LAYER = 16
 PREFETCH_HORIZON = 2
 PREFETCH_MAX_K = 8
 PREFETCH_PROB_THRESH = 0.45
+TRANSPORT_DEFAULT = "bf16"
+STAGE_CHUNK = 2
 MAX_NEW_TOKENS = 64
 
 TEST_PROMPTS = [
@@ -170,15 +172,30 @@ class DriftGuard(nn.Module):
 
 class PinnedExpertPool:
     """
-    Stores all 64 experts of Layers 4..15 in page-locked (pinned) DDR5 RAM as a
-    unified packed tensor [64, 3072, 2048] bfloat16 (12.00 MiB/expert):
-      - rows [0:2048]    -> gate_up_proj [2048, 2048] (8.00 MiB)
-      - rows [2048:3072] -> down_proj.view(1024, 2048) (4.00 MiB)
-    Packing both matrices into one contiguous slice halves WDDM cudaMemcpyAsync launches
-    and transfers 12.00 MiB per expert in a single DMA burst.
+    Stores all 64 experts of offloaded layers in page-locked (pinned) DDR5 RAM.
+    Supports:
+      - transport="int8": Symmetric per-row INT8 + bfloat16 row scales packed into
+        one contiguous [64, packed_bytes] uint8 slice (6.01 MiB/expert; ~4.51 GiB
+        for 12 layers -> 50% lower PCIe transfer volume & host commit).
+      - transport="bf16": Contiguous [64, 3*inter, hidden] bfloat16 (12.00 MiB/expert).
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        transport: str = TRANSPORT_DEFAULT,
+        hidden_dim: int = 2048,
+        inter_dim: int = 1024,
+    ) -> None:
+        if transport not in ("int8", "bf16"):
+            raise ValueError(f"Unsupported transport '{transport}'. Choose 'int8' or 'bf16'.")
+        self.transport = transport
+        self.hidden_dim = hidden_dim
+        self.inter_dim = inter_dim
+        self.gu_bytes = 2 * inter_dim * hidden_dim
+        self.dn_bytes = hidden_dim * inter_dim
+        self.sc_gu_bytes = 2 * inter_dim * 2
+        self.sc_dn_bytes = hidden_dim * 2
+        self.expert_packed_bytes = self.gu_bytes + self.dn_bytes + self.sc_gu_bytes + self.sc_dn_bytes
         self.packed: dict[int, torch.Tensor] = {}
         self.total_bytes: int = 0
 
@@ -187,8 +204,53 @@ class PinnedExpertPool:
         self.packed[layer_idx] = packed_pinned
         self.total_bytes += packed_pinned.numel() * packed_pinned.element_size()
 
+    def write_quantized_proj(
+        self,
+        layer_idx: int,
+        expert_id: int,
+        proj_name: str,
+        tensor_cpu: torch.Tensor,
+    ) -> None:
+        """Quantize one expert projection tensor row-wise to INT8 + BF16 scales into pinned RAM."""
+        dst = self.packed[layer_idx][expert_id]
+        w_f = tensor_cpu.float()
+        sc = (w_f.abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-12)
+        q = torch.round(w_f / sc).clamp(-127, 127).to(torch.int8)
+        q_u8 = q.contiguous().view(torch.uint8).reshape(-1)
+        sc_u8 = sc.to(torch.bfloat16).contiguous().view(torch.uint8).reshape(-1)
+
+        half_gu = self.inter_dim * self.hidden_dim
+        half_sc = self.inter_dim * 2
+        if proj_name == "gate_proj":
+            dst[:half_gu].copy_(q_u8)
+            off_sc = self.gu_bytes + self.dn_bytes
+            dst[off_sc : off_sc + half_sc].copy_(sc_u8)
+        elif proj_name == "up_proj":
+            dst[half_gu : self.gu_bytes].copy_(q_u8)
+            off_sc = self.gu_bytes + self.dn_bytes + half_sc
+            dst[off_sc : off_sc + half_sc].copy_(sc_u8)
+        elif proj_name == "down_proj":
+            dst[self.gu_bytes : self.gu_bytes + self.dn_bytes].copy_(q_u8)
+            off_sc = self.gu_bytes + self.dn_bytes + self.sc_gu_bytes
+            dst[off_sc : off_sc + self.sc_dn_bytes].copy_(sc_u8)
+
     def get_expert_tensor(self, layer_idx: int, expert_id: int) -> torch.Tensor:
         return self.packed[layer_idx][expert_id]
+
+
+@dataclass
+class StreamStagingBuffers:
+    """Reusable per-stream GPU scratch buffers for vectorized INT8 DMA -> BF16 dequant."""
+
+    stage_u8: torch.Tensor
+    tmp_bf16: torch.Tensor
+
+    @property
+    def buffer_bytes(self) -> int:
+        return (
+            self.stage_u8.numel() * self.stage_u8.element_size()
+            + self.tmp_bf16.numel() * self.tmp_bf16.element_size()
+        )
 
 
 class LayerSlotCache:
@@ -275,13 +337,68 @@ class LayerSlotCache:
         expert_id: int,
         pinned_pool: PinnedExpertPool,
         stream: torch.cuda.Stream,
+        staging: StreamStagingBuffers | None = None,
     ) -> None:
-        src = pinned_pool.get_expert_tensor(self.layer_idx, expert_id)
-        src_gu = src[: 2 * self.intermediate_dim, :]
-        src_dn = src[2 * self.intermediate_dim :, :].view(self.hidden_dim, self.intermediate_dim)
+        self._copy_experts_batch_into_slots([slot], [expert_id], pinned_pool, stream, staging=staging)
+
+    def _copy_experts_batch_into_slots(
+        self,
+        slots: list[int],
+        expert_ids: list[int],
+        pinned_pool: PinnedExpertPool,
+        stream: torch.cuda.Stream,
+        staging: StreamStagingBuffers | None = None,
+    ) -> None:
+        if not slots:
+            return
+        if pinned_pool.transport == "bf16":
+            with torch.cuda.stream(stream):
+                for slot, eid in zip(slots, expert_ids):
+                    src = pinned_pool.get_expert_tensor(self.layer_idx, eid)
+                    src_gu = src[: 2 * self.intermediate_dim, :]
+                    src_dn = src[2 * self.intermediate_dim :, :].view(self.hidden_dim, self.intermediate_dim)
+                    self.gate_up_buf[slot].copy_(src_gu, non_blocking=True)
+                    self.down_buf[slot].copy_(src_dn, non_blocking=True)
+            return
+
+        assert staging is not None, "INT8 transport requires StreamStagingBuffers."
+        max_chunk = staging.stage_u8.shape[0]
+        gu_b = pinned_pool.gu_bytes
+        dn_b = pinned_pool.dn_bytes
+        sc_gu_b = pinned_pool.sc_gu_bytes
+        n_inter = self.intermediate_dim
+        n_hidden = self.hidden_dim
+
         with torch.cuda.stream(stream):
-            self.gate_up_buf[slot].copy_(src_gu, non_blocking=True)
-            self.down_buf[slot].copy_(src_dn, non_blocking=True)
+            for s_idx in range(0, len(slots), max_chunk):
+                c_slots = slots[s_idx : s_idx + max_chunk]
+                c_eids = expert_ids[s_idx : s_idx + max_chunk]
+                n = len(c_slots)
+                for i, eid in enumerate(c_eids):
+                    staging.stage_u8[i].copy_(pinned_pool.get_expert_tensor(self.layer_idx, eid), non_blocking=True)
+
+                sb = staging.stage_u8[:n]
+                q_gu = sb[:, :gu_b].view(torch.int8).view(n, 2 * n_inter, n_hidden)
+                q_dn = sb[:, gu_b : gu_b + dn_b].view(torch.int8).view(n, n_hidden, n_inter)
+                sc_gu = sb[:, gu_b + dn_b : gu_b + dn_b + sc_gu_b].view(torch.bfloat16).view(n, 2 * n_inter, 1)
+                sc_dn = sb[:, gu_b + dn_b + sc_gu_b :].view(torch.bfloat16).view(n, n_hidden, 1)
+
+                tmp_gu = staging.tmp_bf16[:n]
+                tmp_dn = staging.tmp_bf16.view(-1)[: n * n_hidden * n_inter].view(n, n_hidden, n_inter)
+                if n == 1:
+                    slot = c_slots[0]
+                    tmp_gu.copy_(q_gu)
+                    torch.mul(tmp_gu[0], sc_gu[0], out=self.gate_up_buf[slot])
+                    tmp_dn.copy_(q_dn)
+                    torch.mul(tmp_dn[0], sc_dn[0], out=self.down_buf[slot])
+                else:
+                    slots_t = torch.tensor(c_slots, device=self.device, dtype=torch.long)
+                    tmp_gu.copy_(q_gu)
+                    tmp_gu.mul_(sc_gu)
+                    self.gate_up_buf.index_copy_(0, slots_t, tmp_gu)
+                    tmp_dn.copy_(q_dn)
+                    tmp_dn.mul_(sc_dn)
+                    self.down_buf.index_copy_(0, slots_t, tmp_dn)
 
     def _allocate_or_evict_slot(
         self,
@@ -341,13 +458,43 @@ class LayerSlotCache:
         pinned_pool: PinnedExpertPool,
         stream: torch.cuda.Stream,
         protected: set[int] | None = None,
+        staging: StreamStagingBuffers | None = None,
     ) -> tuple[int, bool]:
         if expert_id in self.expert_to_slot:
             return self.get_slot(expert_id), True
 
         slot = self._allocate_or_evict_slot(expert_id, protected=protected, is_speculative=False)
-        self._copy_expert_into_slot(slot, expert_id, pinned_pool, stream)
+        self._copy_expert_into_slot(slot, expert_id, pinned_pool, stream, staging=staging)
         return slot, False
+
+    def ensure_experts_batch(
+        self,
+        expert_ids: list[int],
+        pinned_pool: PinnedExpertPool,
+        stream: torch.cuda.Stream,
+        protected: set[int] | None = None,
+        staging: StreamStagingBuffers | None = None,
+        protect_hot_spine: bool = False,
+    ) -> list[int]:
+        """Allocate/evict slots for missing experts and load them in one batched DMA burst."""
+        miss_slots: list[int] = []
+        miss_eids: list[int] = []
+        for eid in expert_ids:
+            if eid in self.expert_to_slot:
+                self.get_slot(eid)
+            else:
+                slot = self._allocate_or_evict_slot(
+                    eid,
+                    protected=protected,
+                    is_speculative=protect_hot_spine,
+                )
+                if slot < 0 and protect_hot_spine:
+                    slot = self._allocate_or_evict_slot(eid, protected=protected, is_speculative=False)
+                miss_slots.append(slot)
+                miss_eids.append(eid)
+        if miss_slots:
+            self._copy_experts_batch_into_slots(miss_slots, miss_eids, pinned_pool, stream, staging=staging)
+        return miss_slots
 
     def ensure_expert_belady(
         self,
@@ -381,7 +528,7 @@ class LayerSlotCache:
 
 
 class VRAMExpertCache:
-    """Manages per-layer LayerSlotCache instances across Layers 4..15."""
+    """Manages per-layer LayerSlotCache instances and stream-isolated INT8 staging buffers."""
 
     def __init__(
         self,
@@ -390,17 +537,41 @@ class VRAMExpertCache:
         hidden_dim: int = 2048,
         intermediate_dim: int = 1024,
         device: torch.device | None = None,
+        transport: str = TRANSPORT_DEFAULT,
     ) -> None:
         dev = device or torch.device("cuda")
         self.capacity = capacity
+        self.transport = transport
         self.caches: dict[int, LayerSlotCache] = {
             layer_idx: LayerSlotCache(layer_idx, capacity, hidden_dim, intermediate_dim, dev)
             for layer_idx in layers
         }
+        self.prefetch_staging: StreamStagingBuffers | None = None
+        self.compute_staging: StreamStagingBuffers | None = None
+        if transport == "int8":
+            packed_bytes = (
+                2 * intermediate_dim * hidden_dim
+                + hidden_dim * intermediate_dim
+                + 2 * intermediate_dim * 2
+                + hidden_dim * 2
+            )
+            self.prefetch_staging = StreamStagingBuffers(
+                stage_u8=torch.empty((STAGE_CHUNK, packed_bytes), device=dev, dtype=torch.uint8),
+                tmp_bf16=torch.empty((STAGE_CHUNK, 2 * intermediate_dim, hidden_dim), device=dev, dtype=torch.bfloat16),
+            )
+            self.compute_staging = StreamStagingBuffers(
+                stage_u8=torch.empty((STAGE_CHUNK, packed_bytes), device=dev, dtype=torch.uint8),
+                tmp_bf16=torch.empty((STAGE_CHUNK, 2 * intermediate_dim, hidden_dim), device=dev, dtype=torch.bfloat16),
+            )
 
     @property
     def total_bytes(self) -> int:
-        return sum(c.buffer_bytes for c in self.caches.values())
+        base = sum(c.buffer_bytes for c in self.caches.values())
+        if self.prefetch_staging is not None:
+            base += self.prefetch_staging.buffer_bytes
+        if self.compute_staging is not None:
+            base += self.compute_staging.buffer_bytes
+        return base
 
     def prefetch_layer(
         self,
@@ -424,7 +595,8 @@ class VRAMExpertCache:
             else:
                 misses.append(eid)
 
-        copied = 0
+        miss_slots: list[int] = []
+        miss_eids: list[int] = []
         for eid in misses:
             slot = cache._allocate_or_evict_slot(
                 eid,
@@ -434,10 +606,19 @@ class VRAMExpertCache:
             )
             if slot < 0:
                 break
-            cache._copy_expert_into_slot(slot, eid, pinned_pool, stream)
-            copied += 1
+            miss_slots.append(slot)
+            miss_eids.append(eid)
 
-        return copied
+        if miss_slots:
+            cache._copy_experts_batch_into_slots(
+                miss_slots,
+                miss_eids,
+                pinned_pool,
+                stream,
+                staging=self.prefetch_staging,
+            )
+
+        return len(miss_slots)
 
 
 # ==============================================================================
@@ -740,6 +921,54 @@ class PreGateExpertsModule(nn.Module):
         out = F.linear(hidden, down_w)
         return out * weights
 
+    def _run_grouped_subset(
+        self,
+        cache: LayerSlotCache,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        subset_eids: list[int],
+        accum_fp32: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run F.grouped_mm over cached slots for the specified active expert subset."""
+        num_tokens, hidden_dim = hidden_states.shape
+        num_top_k = top_k_index.shape[-1]
+        lut_list = [-1] * self.num_experts
+        for eid in subset_eids:
+            lut_list[eid] = cache.expert_to_slot[eid]
+        lut = torch.tensor(lut_list, device=hidden_states.device, dtype=torch.long)
+
+        flat_slots = lut[top_k_index.reshape(-1)]
+        if accum_fp32 is None:
+            slot_g, perm = torch.sort(flat_slots)
+            x_g = hidden_states[perm // num_top_k]
+            counts = torch.histc(slot_g.int(), bins=cache.capacity, min=0, max=cache.capacity - 1)
+            offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+            gu_out = F.grouped_mm(x_g, cache.gate_up_buf.transpose(-2, -1), offs=offs)
+            g, u = gu_out.chunk(2, dim=-1)
+            dn_out = F.grouped_mm(self.act_fn(g) * u, cache.down_buf.transpose(-2, -1), offs=offs)
+            w_out = dn_out * top_k_weights.reshape(-1)[perm].unsqueeze(-1)
+            inv_perm = torch.empty_like(perm)
+            inv_perm[perm] = torch.arange(perm.size(0), device=hidden_states.device)
+            return w_out[inv_perm].view(num_tokens, num_top_k, hidden_dim).sum(dim=1).to(hidden_states.dtype)
+
+        active_pos = torch.nonzero(flat_slots >= 0, as_tuple=False).reshape(-1)
+        if active_pos.numel() == 0:
+            return accum_fp32
+        sel_slots = flat_slots[active_pos]
+        slot_g, perm = torch.sort(sel_slots)
+        orig_pos = active_pos[perm]
+        tok_g = orig_pos // num_top_k
+        x_g = hidden_states[tok_g]
+        counts = torch.histc(slot_g.int(), bins=cache.capacity, min=0, max=cache.capacity - 1)
+        offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
+        gu_out = F.grouped_mm(x_g, cache.gate_up_buf.transpose(-2, -1), offs=offs)
+        g, u = gu_out.chunk(2, dim=-1)
+        dn_out = F.grouped_mm(self.act_fn(g) * u, cache.down_buf.transpose(-2, -1), offs=offs)
+        w_out = dn_out * top_k_weights.reshape(-1)[orig_pos].unsqueeze(-1)
+        accum_fp32.index_add_(0, tok_g, w_out.float())
+        return accum_fp32
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -747,7 +976,8 @@ class PreGateExpertsModule(nn.Module):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         compute_stream = torch.cuda.current_stream(hidden_states.device)
-        cache = self.coordinator.vram_cache.caches[self.layer_idx]
+        vram_cache = self.coordinator.vram_cache
+        cache = vram_cache.caches[self.layer_idx]
         pinned_pool = self.coordinator.pinned_pool
         tel = self.coordinator.telemetry
         rec = tel.record_cuda_timings
@@ -794,8 +1024,13 @@ class PreGateExpertsModule(nn.Module):
                 if rec:
                     m_start, m_end = tel.alloc_event_pair()
                     m_start.record(compute_stream)
-                for eid in misses:
-                    cache.ensure_expert(eid, pinned_pool, compute_stream, protected=protected)
+                cache.ensure_experts_batch(
+                    misses,
+                    pinned_pool,
+                    compute_stream,
+                    protected=protected,
+                    staging=vram_cache.compute_staging,
+                )
                 if rec:
                     m_end.record(compute_stream)
                     tel.miss_dma_windows.append((m_start, m_end))
@@ -818,80 +1053,74 @@ class PreGateExpertsModule(nn.Module):
             self.coordinator.schedule_prefetch_after_layer(self.layer_idx)
             return out_final
 
-        # Prefill path (num_tokens > 1): up to 64 experts may be hit
+        # Prefill path (num_tokens > 1): chunked grouped_mm preserving SLRU hot spine
         with torch.no_grad():
             expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
             expert_hit_list = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero().reshape(-1).tolist()
 
         expert_hit_list = [eid for eid in expert_hit_list if eid != self.num_experts]
-        initial_hits = sum(1 for eid in expert_hit_list if cache.contains(eid))
-        initial_misses = len(expert_hit_list) - initial_hits
+        hit_eids = [eid for eid in expert_hit_list if cache.contains(eid)]
+        miss_eids = [eid for eid in expert_hit_list if not cache.contains(eid)]
 
         tel.total_expert_lookups += len(expert_hit_list)
         tel.prefill_expert_lookups += len(expert_hit_list)
-        tel.total_expert_hits += initial_hits
-        tel.prefill_expert_hits += initial_hits
-        tel.demand_miss_copies += initial_misses
+        tel.total_expert_hits += len(hit_eids)
+        tel.prefill_expert_hits += len(hit_eids)
+        tel.demand_miss_copies += len(miss_eids)
 
         if len(expert_hit_list) <= cache.capacity:
             protected = set(expert_hit_list)
-            prefill_misses: list[int] = []
-            for eid in expert_hit_list:
-                if cache.contains(eid):
-                    cache.get_slot(eid)
-                else:
-                    prefill_misses.append(eid)
-            if prefill_misses:
+            for eid in hit_eids:
+                cache.get_slot(eid, promote=False)
+            if miss_eids:
                 if rec:
                     m_start, m_end = tel.alloc_event_pair()
                     m_start.record(compute_stream)
-                for eid in prefill_misses:
-                    cache.ensure_expert(eid, pinned_pool, compute_stream, protected=protected)
-                if rec:
-                    m_end.record(compute_stream)
-                    tel.miss_dma_windows.append((m_start, m_end))
-
-            # Execute entire prefill batch via grouped_mm over K cache slots
-            lut_list = [cache.expert_to_slot.get(eid, -1) for eid in range(self.num_experts)]
-            lut = torch.tensor(lut_list, device=hidden_states.device, dtype=torch.long)
-            slot_ids_flat = lut[top_k_index.reshape(-1)]
-            slot_g, perm = torch.sort(slot_ids_flat)
-            x_g = hidden_states[perm // num_top_k]
-            counts = torch.histc(slot_g.int(), bins=cache.capacity, min=0, max=cache.capacity - 1)
-            offs = torch.cumsum(counts, dim=0, dtype=torch.int32)
-            gu_out = F.grouped_mm(x_g, cache.gate_up_buf.transpose(-2, -1), offs=offs)
-            g, u = gu_out.chunk(2, dim=-1)
-            dn_out = F.grouped_mm(self.act_fn(g) * u, cache.down_buf.transpose(-2, -1), offs=offs)
-            w_out = dn_out * top_k_weights.reshape(-1)[perm].unsqueeze(-1)
-            inv_perm = torch.empty_like(perm)
-            inv_perm[perm] = torch.arange(perm.size(0), device=hidden_states.device)
-            return w_out[inv_perm].view(num_tokens, num_top_k, hidden_dim).sum(dim=1).to(hidden_states.dtype)
-
-        final_hidden_states = torch.zeros_like(hidden_states)
-        for pos, eid in enumerate(expert_hit_list):
-            if not cache.contains(eid):
-                if rec:
-                    m_start, m_end = tel.alloc_event_pair()
-                    m_start.record(compute_stream)
-                slot = cache.ensure_expert_belady(
-                    eid, expert_hit_list[pos + 1 :], pinned_pool, compute_stream
+                cache.ensure_experts_batch(
+                    miss_eids,
+                    pinned_pool,
+                    compute_stream,
+                    protected=protected,
+                    staging=vram_cache.compute_staging,
                 )
                 if rec:
                     m_end.record(compute_stream)
                     tel.miss_dma_windows.append((m_start, m_end))
-            else:
-                slot = cache.get_slot(eid)
-            w_gu, w_dn = cache.get_slot_weights(slot)
-            top_k_pos, token_idx = torch.where(expert_mask[eid])
-            out = self._run_expert(
-                hidden_states[token_idx],
-                w_gu,
-                w_dn,
-                top_k_weights[token_idx, top_k_pos, None],
+            return self._run_grouped_subset(
+                cache, hidden_states, top_k_index, top_k_weights, expert_hit_list, accum_fp32=None
             )
-            final_hidden_states.index_add_(0, token_idx, out.to(final_hidden_states.dtype))
 
-        return final_hidden_states
+        # Multi-chunk prefill: execute cached hits first, then stream miss chunks in probation slots
+        accum_fp32 = torch.zeros_like(hidden_states, dtype=torch.float32)
+        if hit_eids:
+            self._run_grouped_subset(
+                cache, hidden_states, top_k_index, top_k_weights, hit_eids, accum_fp32=accum_fp32
+            )
+
+        spine_keep = set(cache.protected_lru.keys())
+        chunk_cap = max(1, cache.capacity - len(spine_keep))
+        for start in range(0, len(miss_eids), chunk_cap):
+            chunk = miss_eids[start : start + chunk_cap]
+            chunk_prot = spine_keep | set(chunk)
+            if rec:
+                m_start, m_end = tel.alloc_event_pair()
+                m_start.record(compute_stream)
+            cache.ensure_experts_batch(
+                chunk,
+                pinned_pool,
+                compute_stream,
+                protected=chunk_prot,
+                staging=vram_cache.compute_staging,
+                protect_hot_spine=True,
+            )
+            if rec:
+                m_end.record(compute_stream)
+                tel.miss_dma_windows.append((m_start, m_end))
+            self._run_grouped_subset(
+                cache, hidden_states, top_k_index, top_k_weights, chunk, accum_fp32=accum_fp32
+            )
+
+        return accum_fp32.to(hidden_states.dtype)
 
 
 # ==============================================================================
@@ -1134,16 +1363,17 @@ def build_pregate_engine(
     enable_drift_guard: bool = True,
     stateless_naive: bool = False,
     static_seed_experts: dict[int, list[int]] | None = None,
+    transport: str = TRANSPORT_DEFAULT,
 ) -> tuple[AutoModelForCausalLM, PreGateCoordinator, PinnedExpertPool, VRAMExpertCache, list[Any]]:
     """
     Zero-copy streaming loader for PreGate:
       - Instantiates OLMoE skeleton on meta device (0 RAM / 0 VRAM)
-      - Allocates VRAMExpertCache (K slots/layer) and PinnedExpertPool (9.00 GiB) directly
+      - Allocates VRAMExpertCache (K slots/layer) and PinnedExpertPool directly
       - Streams safetensors shards straight into GPU (resident weights) and pinned DDR5
-        (Layers 4..15 experts), eliminating the 13.8 GB unpinned CPU staging copy.
+        (int8 6.01 MiB/expert or bf16 12.00 MiB/expert), avoiding unpinned staging copies.
     """
     print("\n" + "=" * 72)
-    print(f"PHASE 1: LOADING PREGATE RUNTIME (K={cache_slots}, scout={enable_scout}, drift={enable_drift_guard}, naive={stateless_naive})")
+    print(f"PHASE 1: LOADING PREGATE RUNTIME (K={cache_slots}, transport={transport}, scout={enable_scout}, drift={enable_drift_guard}, naive={stateless_naive})")
     print("=" * 72)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
@@ -1158,13 +1388,14 @@ def build_pregate_engine(
     hidden_dim = config.hidden_size
     inter_dim = config.intermediate_size
 
-    # 1. Pre-allocate VRAMExpertCache (12 layers x K slots)
+    # 1. Pre-allocate VRAMExpertCache (offloaded layers x K slots)
     vram_cache = VRAMExpertCache(
         layers=OFFLOADED_LAYERS,
         capacity=cache_slots,
         hidden_dim=hidden_dim,
         intermediate_dim=inter_dim,
         device=device,
+        transport=transport,
     )
 
     # 2. Load ScoutNet (AI #2) & DriftGuard (AI #3) onto GPU
@@ -1184,7 +1415,7 @@ def build_pregate_engine(
     drift_guard.load_state_dict(drift_ckpt["model_state_dict"])
     drift_guard.eval()
 
-    pinned_pool = PinnedExpertPool()
+    pinned_pool = PinnedExpertPool(transport=transport, hidden_dim=hidden_dim, inter_dim=inter_dim)
     coordinator = PreGateCoordinator(
         scout_net=scout_net,
         drift_guard=drift_guard,
@@ -1213,13 +1444,15 @@ def build_pregate_engine(
 
     pinned_layers = 0
     pageable_fallback_layers: list[int] = []
+    alloc_shape = (NUM_EXPERTS, pinned_pool.expert_packed_bytes) if transport == "int8" else (NUM_EXPERTS, 3 * inter_dim, hidden_dim)
+    alloc_dtype = torch.uint8 if transport == "int8" else torch.bfloat16
     for layer_idx in OFFLOADED_LAYERS:
         layer = model.model.layers[layer_idx]
         act_fn = layer.mlp.experts.act_fn
         try:
             packed_pinned = torch.empty(
-                (NUM_EXPERTS, 3 * inter_dim, hidden_dim),
-                dtype=torch.bfloat16,
+                alloc_shape,
+                dtype=alloc_dtype,
                 pin_memory=True,
             )
             pinned_layers += 1
@@ -1227,8 +1460,8 @@ def build_pregate_engine(
             # Windows WDDM pinned-memory limit can tighten when browsers/IDEs hold RAM;
             # fall back cleanly to pageable DDR5 for remaining layers rather than failing OOM.
             packed_pinned = torch.empty(
-                (NUM_EXPERTS, 3 * inter_dim, hidden_dim),
-                dtype=torch.bfloat16,
+                alloc_shape,
+                dtype=alloc_dtype,
                 pin_memory=False,
             )
             pageable_fallback_layers.append(layer_idx)
@@ -1286,14 +1519,17 @@ def build_pregate_engine(
                         elif proj_name == "down_proj":
                             exp_mod.down_proj.data[eid].copy_(t_gpu)
                     else:
-                        dst = pinned_pool.packed[layer_idx][eid]
-                        t_bf16 = t.to(dtype=torch.bfloat16)
-                        if proj_name == "gate_proj":
-                            dst[:inter_dim, :].copy_(t_bf16)
-                        elif proj_name == "up_proj":
-                            dst[inter_dim : 2 * inter_dim, :].copy_(t_bf16)
-                        elif proj_name == "down_proj":
-                            dst[2 * inter_dim :, :].copy_(t_bf16.contiguous().view(inter_dim, hidden_dim))
+                        if transport == "int8":
+                            pinned_pool.write_quantized_proj(layer_idx, eid, proj_name, t)
+                        else:
+                            dst = pinned_pool.packed[layer_idx][eid]
+                            t_bf16 = t.to(dtype=torch.bfloat16)
+                            if proj_name == "gate_proj":
+                                dst[:inter_dim, :].copy_(t_bf16)
+                            elif proj_name == "up_proj":
+                                dst[inter_dim : 2 * inter_dim, :].copy_(t_bf16)
+                            elif proj_name == "down_proj":
+                                dst[2 * inter_dim :, :].copy_(t_bf16.contiguous().view(inter_dim, hidden_dim))
                 else:
                     _assign_module_param(key, t.to(device=device, dtype=torch.bfloat16))
 
@@ -1345,6 +1581,7 @@ def build_pregate_engine(
 def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Stage 3 Asynchronous MoE Runtime")
     parser.add_argument("--model", type=str, default="base", choices=["base", "instruct"], help="Model variant")
+    parser.add_argument("--transport", type=str, default=TRANSPORT_DEFAULT, choices=["int8", "bf16"], help="Offloaded expert transport format")
     parser.add_argument("--recalibrate", action="store_true", help="Re-run unmodified baseline & DriftGuard training")
     parser.add_argument("--phase0-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -1369,10 +1606,11 @@ def main() -> None:
         force_recalibrate=False,
     )
 
-    # Phase 1: Build PreGate runtime strictly < 6.5 GB VRAM
+    # Phase 1: Build PreGate runtime
     model, coordinator, pinned_pool, vram_cache, hook_handles = build_pregate_engine(
         drift_ckpt=drift_ckpt,
         device=device,
+        transport=args.transport,
     )
 
     # Warm up cuBLAS/SDPA/ScoutNet/DriftGuard CUDA kernels (2 tokens) before resetting
