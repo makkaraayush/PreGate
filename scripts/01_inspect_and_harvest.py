@@ -1,12 +1,15 @@
 """
-Stage 1: Inspect OLMoE-1B-7B-0924 module hierarchy and harvest Layer 3 hidden states
-along with ground-truth top-8 MoE routing decisions for Layers 4 through 15.
+Stage 1: Inspect OLMoE-1B-7B-0924 module hierarchy and harvest multi-tap hidden states
+(Layer 1, Layer 6, Layer 11) along with ground-truth top-8 MoE routing decisions for
+Layers 2 through 15 across an expanded 24,000+ token multi-domain corpus.
 
 Outputs:
     scout_dataset.pt -> dict with:
-        - "X": torch.float16 tensor of shape [N, 2048] (Layer 3 output hidden states)
-        - "Y": torch.float32 multi-hot tensor of shape [N, 12, 64] (1.0 at 8 active experts)
-        - "meta": metadata dict (model_id, layer range, token counts, domain breakdown)
+        - "X"     : torch.float16 tensor [N, 2048] (Layer 1 output -> ScoutNet)
+        - "X_mid" : torch.float16 tensor [N, 2048] (Layer 6 output -> MidGuard)
+        - "X_deep": torch.float16 tensor [N, 2048] (Layer 11 output -> DriftGuard)
+        - "Y"     : torch.uint8 multi-hot tensor [N, 14, 64] (1 at 8 active experts for L2..L15)
+        - "meta"  : metadata dict (model_id, layer range, token counts, domain breakdown)
 """
 
 from __future__ import annotations
@@ -27,12 +30,14 @@ MODEL_ID = "allenai/OLMoE-1B-7B-0924"
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT_PATH = os.path.join(REPO_ROOT, "checkpoints", "scout_dataset.pt")
 os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
-SCOUT_INPUT_LAYER = 3
-TARGET_LAYERS = list(range(4, 16))  # Layers 4..15 (12 MoE layers)
+SCOUT_INPUT_LAYER = 1
+MID_GUARD_LAYER = 6
+DRIFT_GUARD_LAYER = 11
+TARGET_LAYERS = list(range(2, 16))  # Layers 2..15 (14 offloaded MoE layers)
 NUM_EXPERTS = 64
 TOP_K = 8
 MAX_SEQ_LEN = 256
-TARGET_TOKENS = 10_000
+TARGET_TOKENS = 24_000
 
 
 def build_diverse_prompts() -> list[tuple[str, str]]:
@@ -527,16 +532,25 @@ def main() -> None:
         print(f"GPU: {props.name} | Total VRAM: {props.total_memory / (1024**2):.1f} MB")
 
     # ------------------------------------------------------------------
-    # 1. Load OLMoE-1B-7B-0924 in bfloat16 with device_map='auto'
+    # 1. Load OLMoE in bfloat16 with local-first resolution
     # ------------------------------------------------------------------
     print(f"\nLoading tokenizer & model: {MODEL_ID} (dtype=torch.bfloat16, device_map='auto')...")
     t0 = time.perf_counter()
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID,
-        dtype=torch.bfloat16,
-        device_map="auto",
-    )
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, local_files_only=True)
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_ID,
+            dtype=torch.bfloat16,
+            device_map="auto",
+            local_files_only=True,
+        )
+    except Exception:
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+        model = AutoModelForCausalLM.from_pretrained(
+            MODEL_ID,
+            dtype=torch.bfloat16,
+            device_map="auto",
+        )
     model.eval()
     print(f"Model loaded in {time.perf_counter() - t0:.2f}s.")
 
@@ -549,29 +563,21 @@ def main() -> None:
     inspect_layer_hierarchy(model)
 
     # ------------------------------------------------------------------
-    # 2. Register Forward Hooks on Layer 3 and Layers 4..15 Router Gates
+    # 2. Register Forward Hooks on L1, L6, L11 and Layers 2..15 Router Gates
     # ------------------------------------------------------------------
-    # Per-forward-pass capture dictionary overwritten after every prompt.
-    # Every tensor stored here MUST be .detach().cpu() inside the hook so:
-    #   (a) .detach() severs any autograd computation graph references
-    #   (b) .cpu() immediately moves activations out of scarce 16 GB VRAM
     captured: dict[str, Any] = {
-        "layer3_hidden": None,
+        "tap_hidden": {},
         "gate_top8": {},
     }
 
-    def layer3_hook(module: torch.nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
-        # OlmoeDecoderLayer.forward() returns hidden_states tensor directly (or tuple in older versions)
-        hidden = output[0] if isinstance(output, tuple) else output
-        # Flatten [batch=1, seq_len, 2048] -> [seq_len, 2048], sever autograd & move to CPU RAM
-        hidden_2d = hidden.detach().reshape(-1, hidden.shape[-1]).cpu()
-        captured["layer3_hidden"] = hidden_2d
+    def make_tap_hook(tap_idx: int):
+        def tap_hook(module: torch.nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
+            hidden = output[0] if isinstance(output, tuple) else output
+            captured["tap_hidden"][tap_idx] = hidden.detach().reshape(-1, hidden.shape[-1]).cpu()
+        return tap_hook
 
     def make_gate_hook(layer_idx: int):
         def gate_hook(module: torch.nn.Module, inputs: tuple[Any, ...], output: Any) -> None:
-            # In transformers v5+, OlmoeTopKRouter.forward() returns a 3-tuple:
-            #   (router_logits [T, 64], router_scores [T, 8], router_indices [T, 8])
-            # Fallback if a future/older version returns raw logits [T, 64] directly.
             if isinstance(output, tuple) and len(output) >= 3:
                 top_k_indices = output[2].detach().cpu()
             else:
@@ -584,52 +590,63 @@ def main() -> None:
         return gate_hook
 
     hook_handles = []
-    hook_handles.append(model.model.layers[SCOUT_INPUT_LAYER].register_forward_hook(layer3_hook))
+    for tap_idx in (SCOUT_INPUT_LAYER, MID_GUARD_LAYER, DRIFT_GUARD_LAYER):
+        hook_handles.append(model.model.layers[tap_idx].register_forward_hook(make_tap_hook(tap_idx)))
     for layer_idx in TARGET_LAYERS:
         handle = model.model.layers[layer_idx].mlp.gate.register_forward_hook(make_gate_hook(layer_idx))
         hook_handles.append(handle)
 
     print(
-        f"Registered 1 Layer-{SCOUT_INPUT_LAYER} output hook + "
+        f"Registered multi-tap hooks (L{SCOUT_INPUT_LAYER}, L{MID_GUARD_LAYER}, L{DRIFT_GUARD_LAYER}) + "
         f"{len(TARGET_LAYERS)} router gate hooks (Layers {TARGET_LAYERS[0]}..{TARGET_LAYERS[-1]})."
     )
 
     # ------------------------------------------------------------------
-    # 3. Build 50+ diverse prompts & ensure >= 10,000 non-padding tokens
+    # 3. Build diverse prompts (>= 24,000 tokens; includes chat formatting for Instruct)
     # ------------------------------------------------------------------
     prompts = build_diverse_prompts()
 
-    # Check how many tokens those 50 prompts produce; if under TARGET_TOKENS,
-    # append extra WikiText chunks or longer samples so we cleanly hit ~10,000+ tokens.
     tokenized_samples: list[tuple[str, torch.Tensor]] = []
     total_planned_tokens = 0
-    for domain, text in prompts:
-        enc = tokenizer(text, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
+    for idx_p, (domain, text) in enumerate(prompts):
+        # Mix chat-formatted prompts for Instruct so predictor matches real conversation templates
+        if args.model == "instruct" and getattr(tokenizer, "chat_template", None) and idx_p % 2 == 0:
+            formatted = tokenizer.apply_chat_template(
+                [{"role": "user", "content": text}],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            enc = tokenizer(formatted, add_special_tokens=False, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
+        else:
+            enc = tokenizer(text, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
         seq_len = int(enc["input_ids"].shape[1])
         tokenized_samples.append((domain, enc["input_ids"]))
         total_planned_tokens += seq_len
 
-    # If average prompt length is < 200 tokens, top up from WikiText chunks up to TARGET_TOKENS
+    # Fill remaining tokens cleanly from WikiText validation + train splits (local cache first)
     if total_planned_tokens < TARGET_TOKENS:
-        try:
-            ds_val = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="validation")
-            buf: list[str] = []
-            for row in ds_val:
-                line = row["text"].strip()
-                if not line or (line.startswith("=") and line.endswith("=")):
-                    continue
-                buf.append(line)
-                if len(" ".join(buf).split()) >= 220:
-                    chunk = " ".join(buf)
-                    buf = []
-                    enc = tokenizer(chunk, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
-                    seq_len = int(enc["input_ids"].shape[1])
-                    tokenized_samples.append(("wikitext_extra", enc["input_ids"]))
-                    total_planned_tokens += seq_len
-                    if total_planned_tokens >= TARGET_TOKENS:
-                        break
-        except Exception:
-            pass
+        for wt_split in ("validation", "train"):
+            if total_planned_tokens >= TARGET_TOKENS:
+                break
+            try:
+                ds_extra = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split=wt_split)
+                buf: list[str] = []
+                for row in ds_extra:
+                    line = row["text"].strip()
+                    if not line or (line.startswith("=") and line.endswith("=")):
+                        continue
+                    buf.append(line)
+                    if len(" ".join(buf).split()) >= 200:
+                        chunk = " ".join(buf)
+                        buf = []
+                        enc = tokenizer(chunk, return_tensors="pt", truncation=True, max_length=MAX_SEQ_LEN)
+                        seq_len = int(enc["input_ids"].shape[1])
+                        tokenized_samples.append((f"wikitext_{wt_split}", enc["input_ids"]))
+                        total_planned_tokens += seq_len
+                        if total_planned_tokens >= TARGET_TOKENS:
+                            break
+            except Exception:
+                pass
 
     print(
         f"Prepared {len(tokenized_samples)} diverse sequences totaling "
@@ -637,62 +654,62 @@ def main() -> None:
     )
 
     # ------------------------------------------------------------------
-    # 4. Run Inference & Collect Ground-Truth Routing Traces
+    # 4. Run Inference & Collect Ground-Truth Multi-Tap Routing Traces
     # ------------------------------------------------------------------
     if torch.cuda.is_available():
         torch.cuda.reset_peak_memory_stats()
 
-    # Figure out input embedding device (cuda:0 when using device_map='auto')
     embed_device = model.model.embed_tokens.weight.device
 
-    all_x_cpu: list[torch.Tensor] = []
+    all_x1_cpu: list[torch.Tensor] = []
+    all_x6_cpu: list[torch.Tensor] = []
+    all_x11_cpu: list[torch.Tensor] = []
     all_y_cpu: list[torch.Tensor] = []
     domain_token_counts: dict[str, int] = {}
 
     t_infer = time.perf_counter()
     with torch.inference_mode():
-        for domain, input_ids in tqdm(tokenized_samples, desc="Harvesting OLMoE traces"):
-            captured["layer3_hidden"] = None
+        for domain, input_ids in tqdm(tokenized_samples, desc="Harvesting multi-tap traces"):
+            captured["tap_hidden"].clear()
             captured["gate_top8"].clear()
 
-            # use_cache=False prevents allocating KV cache in VRAM during trace collection
             _ = model(input_ids=input_ids.to(embed_device), use_cache=False)
 
-            layer3_h = captured["layer3_hidden"]
-            assert layer3_h is not None, "Layer 3 hook did not fire!"
+            h1 = captured["tap_hidden"][SCOUT_INPUT_LAYER]
+            h6 = captured["tap_hidden"][MID_GUARD_LAYER]
+            h11 = captured["tap_hidden"][DRIFT_GUARD_LAYER]
             seq_len = int(input_ids.shape[1])
-            assert layer3_h.shape == (seq_len, 2048), f"Unexpected Layer 3 shape: {layer3_h.shape}"
+            assert h1.shape == (seq_len, 2048), f"Unexpected Layer {SCOUT_INPUT_LAYER} shape: {h1.shape}"
 
-            # Build multi-hot target tensor for this sequence: [seq_len, 12, 64]
-            # Each row has exactly 8 active experts set to 1.0 (for BCEWithLogitsLoss).
-            seq_multi_hot = torch.zeros((seq_len, len(TARGET_LAYERS), NUM_EXPERTS), dtype=torch.float32)
+            seq_multi_hot = torch.zeros((seq_len, len(TARGET_LAYERS), NUM_EXPERTS), dtype=torch.uint8)
             for out_idx, layer_idx in enumerate(TARGET_LAYERS):
                 top8_idx = captured["gate_top8"][layer_idx]
                 assert top8_idx.shape == (seq_len, TOP_K), (
                     f"Layer {layer_idx} top-k shape mismatch: {top8_idx.shape}"
                 )
-                seq_multi_hot[:, out_idx, :].scatter_(dim=-1, index=top8_idx.long(), value=1.0)
+                seq_multi_hot[:, out_idx, :].scatter_(dim=-1, index=top8_idx.long(), value=1)
 
-            # Cast Layer 3 hidden state to float16 for compact storage as specified
-            all_x_cpu.append(layer3_h.to(torch.float16))
+            all_x1_cpu.append(h1.to(torch.float16))
+            all_x6_cpu.append(h6.to(torch.float16))
+            all_x11_cpu.append(h11.to(torch.float16))
             all_y_cpu.append(seq_multi_hot)
             domain_token_counts[domain] = domain_token_counts.get(domain, 0) + seq_len
 
-            # Drop references immediately
-            captured["layer3_hidden"] = None
+            captured["tap_hidden"].clear()
             captured["gate_top8"].clear()
 
     elapsed = time.perf_counter() - t_infer
 
-    # Always remove hooks cleanly when done
     for handle in hook_handles:
         handle.remove()
 
     # ------------------------------------------------------------------
     # 5. Assemble, Validate, and Save scout_dataset.pt + Print VRAM Usage
     # ------------------------------------------------------------------
-    X = torch.cat(all_x_cpu, dim=0).contiguous()  # [N, 2048], torch.float16
-    Y = torch.cat(all_y_cpu, dim=0).contiguous()  # [N, 12, 64], torch.float32
+    X = torch.cat(all_x1_cpu, dim=0).contiguous()
+    X_mid = torch.cat(all_x6_cpu, dim=0).contiguous()
+    X_deep = torch.cat(all_x11_cpu, dim=0).contiguous()
+    Y = torch.cat(all_y_cpu, dim=0).contiguous()
 
     assert not torch.isnan(X).any(), "NaN detected in harvested X!"
     assert not torch.isinf(X).any(), "Inf detected in float16 X!"
@@ -704,10 +721,14 @@ def main() -> None:
 
     dataset_payload = {
         "X": X,
+        "X_mid": X_mid,
+        "X_deep": X_deep,
         "Y": Y,
         "meta": {
             "model_id": MODEL_ID,
             "scout_input_layer": SCOUT_INPUT_LAYER,
+            "mid_guard_layer": MID_GUARD_LAYER,
+            "drift_guard_layer": DRIFT_GUARD_LAYER,
             "target_layers": TARGET_LAYERS,
             "num_experts": NUM_EXPERTS,
             "top_k": TOP_K,
@@ -720,13 +741,12 @@ def main() -> None:
     file_mb = os.path.getsize(OUTPUT_PATH) / (1024**2)
 
     print("\n" + "=" * 72)
-    print("STAGE 1 HARVEST COMPLETE")
+    print("STAGE 1 MULTI-TAP HARVEST COMPLETE")
     print("=" * 72)
     print(f"Elapsed inference time : {elapsed:.2f}s ({X.shape[0] / elapsed:.1f} tok/s)")
     print(f"Saved file             : {os.path.abspath(OUTPUT_PATH)} ({file_mb:.2f} MB)")
-    print(f"X shape & dtype        : {tuple(X.shape)} | {X.dtype}")
+    print(f"X (L{SCOUT_INPUT_LAYER}) / X_mid (L{MID_GUARD_LAYER}) / X_deep (L{DRIFT_GUARD_LAYER}): {tuple(X.shape)} | {X.dtype}")
     print(f"Y shape & dtype        : {tuple(Y.shape)} | {Y.dtype}")
-    print(f"X value range          : [{X.min().item():.3f}, {X.max().item():.3f}]")
     print(f"Domain token counts    : {domain_token_counts}")
 
     if torch.cuda.is_available():

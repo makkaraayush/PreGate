@@ -142,13 +142,15 @@ def measure_pcie_bandwidth() -> dict[str, float]:
 
 
 def compute_static_popularity_seeds(dataset_path: str) -> dict[int, list[int]]:
-    """Compute top-most-frequent expert IDs per layer (L4..L15) from harvested dataset."""
+    """Compute top-most-frequent expert IDs per offloaded layer from harvested dataset."""
     payload = torch.load(dataset_path, map_location="cpu", weights_only=True)
-    Y = payload["Y"]  # [N, 12, 64]
-    freq = Y.sum(dim=0)  # [12, 64]
+    Y = payload["Y"]  # [N, num_layers, 64]
+    meta = payload.get("meta", {})
+    target_layers = list(meta.get("target_layers", list(range(2, 2 + Y.shape[1]))))
+    freq = Y.sum(dim=0)
     seeds: dict[int, list[int]] = {}
-    for idx in range(12):
-        seeds[4 + idx] = torch.argsort(freq[idx], descending=True).tolist()
+    for idx, l_idx in enumerate(target_layers):
+        seeds[l_idx] = torch.argsort(freq[idx], descending=True).tolist()
     return seeds
 
 
@@ -354,7 +356,7 @@ def run_worker(mode: str, k_slots: int, model_key: str, cycles: int) -> dict[str
                 "matched_tokens": gen_toks,
                 "drift_checks": 0,
                 "drift_triggers": 0,
-                "per_layer_decode_hit_pct": {f"L{l}": 100.0 for l in range(4, 16)},
+                "per_layer_decode_hit_pct": {f"L{l}": 100.0 for l in eng.OFFLOADED_LAYERS},
             })
         return _aggregate_cycles("baseline_vram", 64, load_sec, cycle_runs)
 
@@ -445,24 +447,29 @@ def run_worker(mode: str, k_slots: int, model_key: str, cycles: int) -> dict[str
         peak_res_mb = torch.cuda.max_memory_reserved() / (1024**2)
 
         decode_hit_pct = 100.0 * tel.decode_expert_hits / max(1, tel.decode_expert_lookups)
-        deep_hits = sum(tel.per_layer_decode_hits[l] for l in (13, 14, 15))
-        deep_lookups = sum(tel.per_layer_decode_lookups[l] for l in (13, 14, 15))
+        target_layers = coordinator.target_layers
+        deep_layers = [l for l in target_layers if l >= 13]
+        early_layers = [l for l in target_layers if l < 13]
+        deep_hits = sum(tel.per_layer_decode_hits[l] for l in deep_layers)
+        deep_lookups = sum(tel.per_layer_decode_lookups[l] for l in deep_layers)
         deep_hit_pct = 100.0 * deep_hits / max(1, deep_lookups)
-        early_hits = sum(tel.per_layer_decode_hits[l] for l in range(4, 13))
-        early_lookups = sum(tel.per_layer_decode_lookups[l] for l in range(4, 13))
+        early_hits = sum(tel.per_layer_decode_hits[l] for l in early_layers)
+        early_lookups = sum(tel.per_layer_decode_lookups[l] for l in early_layers)
         early_hit_pct = 100.0 * early_hits / max(1, early_lookups)
 
         total_exposed_stall_ms = tel.total_exposed_wait_ms + tel.total_exposed_miss_dma_ms
-        decode_steps = max(1, tel.decode_expert_lookups // (12 * 8))
+        decode_steps = max(1, tel.decode_expert_lookups // (len(target_layers) * 8))
         exposed_stall_ms_per_tok = total_exposed_stall_ms / decode_steps
-        scout_drift_ms_per_tok = (tel.total_scout_ms + tel.total_drift_ms) / max(1, tel.scout_invocations)
+        scout_drift_ms_per_tok = (
+            tel.total_scout_ms + getattr(tel, "total_mid_ms", 0.0) + tel.total_drift_ms
+        ) / max(1, tel.scout_invocations)
         async_dma_ms_per_tok = tel.total_dma_ms / max(1, decode_steps)
         mean_latency_ms_per_tok = (gen_elapsed_sec * 1000.0) / max(1, generated_tokens)
         throughput_tok_s = generated_tokens / gen_elapsed_sec
 
         per_layer_hit_pct = {
             f"L{l}": round(100.0 * tel.per_layer_decode_hits[l] / max(1, tel.per_layer_decode_lookups[l]), 2)
-            for l in eng.OFFLOADED_LAYERS
+            for l in target_layers
         }
 
         cycle_runs.append({
@@ -590,23 +597,30 @@ def generate_benchmark_plot(data: dict[str, Any], plot_path: str) -> None:
         )
     ax.legend(loc="upper left", fontsize=8.5)
 
-    # Panel B: Layer-by-Layer Decode Cache Hit Rate (L4..L15)
+    # Panel B: Layer-by-Layer Decode Cache Hit Rate (dynamic offloaded range, e.g. L2..L15)
     ax = axes[0, 1]
-    layers = list(range(4, 16))
+    layers = sorted(int(k[1:]) for k in ablation[0]["per_layer_decode_hit_pct"].keys())
     static_row = next(r for r in ablation if r["mode"] == "static_popularity")
     scout_row = next(r for r in ablation if r["mode"] == "scout_only")
     full_row = next(r for r in ablation if r["mode"] == "full_triple_ai")
 
-    ax.plot(layers, [static_row["per_layer_decode_hit_pct"][f"L{l}"] for l in layers], marker="^", linewidth=2.0, color="#d95f02", label=f"Static Popularity ({static_row['overall_decode_hit_rate_pct']:.1f}% avg)")
-    ax.plot(layers, [scout_row["per_layer_decode_hit_pct"][f"L{l}"] for l in layers], marker="s", linewidth=2.0, color="#2b8cbe", label=f"PreGate ScoutNet ({scout_row['overall_decode_hit_rate_pct']:.1f}% avg)")
-    ax.plot(layers, [full_row["per_layer_decode_hit_pct"][f"L{l}"] for l in layers], marker="o", linewidth=2.4, color="#1b9e77", label=f"PreGate Full Triple-AI ({full_row['overall_decode_hit_rate_pct']:.1f}% avg)")
-    ax.axvspan(12.6, 15.4, color="#fdb462", alpha=0.16, label="DriftGuard Zone (L13-L15)")
+    s_vals = [static_row["per_layer_decode_hit_pct"][f"L{l}"] for l in layers]
+    c_vals = [scout_row["per_layer_decode_hit_pct"][f"L{l}"] for l in layers]
+    f_vals = [full_row["per_layer_decode_hit_pct"][f"L{l}"] for l in layers]
+
+    ax.plot(layers, s_vals, marker="^", linewidth=2.0, color="#d95f02", label=f"Static Popularity ({static_row['overall_decode_hit_rate_pct']:.1f}% avg)")
+    ax.plot(layers, c_vals, marker="s", linewidth=2.0, color="#2b8cbe", label=f"PreGate ScoutNet ({scout_row['overall_decode_hit_rate_pct']:.1f}% avg)")
+    ax.plot(layers, f_vals, marker="o", linewidth=2.4, color="#1b9e77", label=f"PreGate 3-Stage Cascade ({full_row['overall_decode_hit_rate_pct']:.1f}% avg)")
+    if 8 in layers:
+        ax.axvspan(7.6, 12.4, color="#8dd3c7", alpha=0.14, label="MidGuard Zone (L8-L12)")
+    ax.axvspan(12.6, layers[-1] + 0.4, color="#fdb462", alpha=0.18, label="DriftGuard Zone (L13-L15)")
     ax.set_xticks(layers)
     ax.set_xlabel("OLMoE Layer Index", fontsize=10.5, fontweight="bold")
     ax.set_ylabel("Decode Cache Hit Rate (%)", fontsize=10.5, fontweight="bold")
-    ax.set_title("B. Layer-by-Layer Cache Hit Rate (L4 -> L15)", fontsize=11.5, fontweight="bold")
-    ax.set_ylim(48, 100)
-    ax.legend(loc="lower left", fontsize=8.5)
+    ax.set_title(f"B. Layer-by-Layer Cache Hit Rate (L{layers[0]} -> L{layers[-1]})", fontsize=11.5, fontweight="bold")
+    min_y = min(min(s_vals), min(c_vals), min(f_vals))
+    ax.set_ylim(max(20.0, min_y - 5.0), 100.0)
+    ax.legend(loc="lower left", fontsize=8.0)
 
     # Panel C: VRAM-Throughput Pareto Sweep (K=8, 12, 16, 24) vs Stock Baseline
     ax = axes[1, 0]
