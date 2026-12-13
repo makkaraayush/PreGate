@@ -5,129 +5,137 @@
 [![Architecture sm_120](https://img.shields.io/badge/Arch-Blackwell%20sm__120-0071c5?style=flat-square)](https://www.nvidia.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-**PreGate** eliminates the zero-lookahead stall in memory-constrained Mixture-of-Experts (MoE) inference by predicting downstream routing paths from early-layer hidden states and overlapping asynchronous host-to-device (H2D) PCIe DMA transfers behind active GPU compute. Across 4-way ablations on `allenai/OLMoE-1B-7B-0924` (16 layers, 64 experts per layer, top-8 active routing), PreGate decouples resident weight footprint from active decode stalls without modifying base model weights.
+**PreGate** eliminates the zero-lookahead stall in memory-constrained Mixture-of-Experts (MoE) inference by predicting downstream routing paths from early-layer hidden states and pacing asynchronous host-to-device (H2D) PCIe DMA transfers behind active GPU compute. Evaluated across 4-cycle benchmarks on `allenai/OLMoE-1B-7B-0924` (`16` layers, `64` experts per layer, `top-8` active routing), PreGate offloads 14 of 16 expert layers (`L2-L15`) to pinned DDR5 memory, slashes peak GPU memory down to **`4.01-5.32 GiB`** (`61.8%-71.2%` VRAM reduction vs. `13.91 GiB` Stock resident execution), sustains up to **`92.07%` decode cache hit rates (`43.19 tok/s`)**, and reproduces **`320/320` (`100.00%`) bit-exact greedy token parity** against unmodified Stock `OLMoE` on both Base and Instruct models.
 
 ### Headline Telemetry (RTX 5080 16 GB + Ryzen 7 9800X3D, 4-Cycle Averages)
 
-* **53.8% Peak VRAM Reduction (at `K=16`):** Reduces peak reserved VRAM from `13.91 GiB` (`14,242 MiB` Stock resident baseline) down to `6.43 GiB` (`6,582 MiB`), freeing `7.48 GiB` of GDDR7 headroom for KV caches (`5.30 GiB` reserved at `K=8`, a `61.9%` reduction; `6.69 GiB` max across the 105-prompt Instruct benchmark).
-* **98.67% – 99.65% Async Prefetch DMA Overlap:** Masks scheduled H2D expert transfers on a dedicated CUDA `prefetch_stream` behind GPU compute — achieving `99.65%` overlap across `47,612` generated tokens in the 105-prompt Instruct evaluation (`424,474.2 ms` scheduled DMA vs. `1,490.54 ms` exposed wait) and `98.67%` (`2,109.95 ms` DMA vs. `28.04 ms` wait) in 4-cycle `K=16` Base ablation (`98.84%` on Instruct).
-* **61.6% – 74.5% Exposed PCIe Stall Reduction:** Cuts exposed PCIe stall from `24.25 ms/tok` (Naive Sync) down to `9.30 ms/tok` at `K=16` and `6.18 ms/tok` at `K=24` on Base (`24.34 -> 10.09 -> 6.65 ms/tok` on Instruct).
-* **85.30% Decode Cache Hit Rate (`90.77%` at `K=24`):** Layer 3 `ScoutNet` (`79.90 us` kernel) + conditional Layer 11 `DriftGuard` raise `L13-L15` deep-layer hit rates from `67.94%` (Static Popularity) and `81.52%` (`ScoutNet` alone) up to `84.58%` (`84.40%` on Instruct), with **`309/320` (`96.6%`)** greedy token parity on Instruct (`219/320` on Base).
+* **61.8% - 71.2% Peak VRAM Reduction:** Cuts peak reserved VRAM from `13.91 GiB` (Stock resident baseline; `14.41 GiB` pre-KV peak) down to **`5.32 GiB`** at `K=16` (`8.59 GiB` freed; `5.54 GiB` max across a `51,964`-token 105-prompt sweep) and **`4.01 GiB`** at `K=8`, while `K=24` (`6.63 GiB`, `-52.3%`) delivers **`47.38 tok/s` decode (`43.19 tok/s` overall) at `91.81%-92.07%` cache hit rate**.
+* **100.00% Bit-Exact Stock Token Parity:** By pairing contiguous split `gate_up_buf`/`down_buf` caches with Stock-matched single-token `torch.bmm` decode and FP32-accumulated chunked `F.grouped_mm` prefill, `bf16` PreGate matches **`320/320` (`100.00%`)** greedy tokens on both Base and Instruct reference suites.
+* **3-Stage Progressive Lookahead Cascade (`L1 -> L6 -> L11`):** Taps Layer 1 via `ScoutNet` (`85.60 us`), refines mid/deep manifests at Layer 6 via `MidGuard` (`70.4 us`) and at Layer 11 via `DriftGuard` (`71.6 us`), reaching **`93.44%-93.65%` Recall@12 (`96.82%` Recall@16)** in offline validation and **`87.01%-87.92%`** end-to-end runtime decode cache hits (`87.86%-88.23%` on `L13-L15` at `K=16`, `92.41%-92.49%` at `K=24`).
+* **Sliding-Horizon DMA Pacing & 2-Tier SLRU Hot Spine:** Masks **`97.4%-98.6%`** of scheduled async H2D transfers behind active layer compute (`62.56-80.14 ms` exposed barrier wait vs. `2,795.69-3,390.47 ms` async DMA at `K=16`), cutting exposed PCIe stall by **`76.0%-76.5%`** (`27.6 ms/tok -> 6.48-6.62 ms/tok`) and lifting throughput **`+64%-+68%`** over Naive Sync offloading (`22.86 -> 38.30 tok/s` Base, `22.89 -> 37.49 tok/s` Instruct; **`+30.1%` faster** on 105-prompt Instruct eval than v1 while using **`1.15 GiB` less VRAM**).
+* **Pre-Packed Cold Start + Dual BF16/INT8 Transport:** `pregate_resident.safetensors` + `pregate_offload_{bf16,int8}.bin` drops cold model load from `14-22s` down to **`7.07-7.53s`** (`bf16`, `10.50 GiB` pinned DDR5) or **`3.30s`** (`--transport int8`, `5.26 GiB` pinned DDR5).
 
 ---
 
-## System Architecture: The Triple-AI Hybrid Rewire
+## System Architecture
 
 ![PreGate Systems Evaluation](assets/pregate_benchmark_results.png)
 
-In standard `bfloat16` execution, `OLMoE-1B-7B` packs all 64 experts per layer into contiguous 3D parameter tensors (`gate_up_proj` and `down_proj`), consuming `14.41 GiB` reserved VRAM (`13.03 GiB` allocated) even before scaling KV cache budgets. Offloading experts on demand stalls the GPU at every layer boundary because router indices are resolved immediately before the expert matrix multiplies. PreGate replaces reactive demand paging with four coordinated components:
+In unmodified `bfloat16` inference, `OLMoE-1B-7B` packs 64 experts per layer into 3D tensors (`gate_up_proj` and `down_proj`), occupying `13.91-14.41 GiB` reserved VRAM even at short contexts. Naive expert offloading stalls at every layer boundary because router decisions arrive at `0 ms` notice immediately before the FFN executes. PreGate replaces reactive demand paging with a pipelined runtime across five layers of coordination:
 
-1. **Zero-Copy Streaming Loader and `PinnedExpertPool` (`scripts/03_async_engine.py`)**
-   Instead of loading a full `14 GB` state dict into pageable CPU memory before eviction, `build_pregate_engine` initializes the model via `init_empty_weights()` and streams cold shards directly from `safetensors.safe_open` into GPU shared weights (Layers 0-3 + shared attention/norms/routers) and a page-locked DDR5 warehouse (`9.00 GiB` / `9.66 GB` across Layers 4-15). Each expert's `gate_up_proj` and `down_proj` weights are packed contiguously as `[64, 3072, 2048]` `bfloat16`, making every expert fetch a single contiguous `12 MiB` DMA transfer (`44.73 GB/s` pinned single-slice vs. `34.24 GB/s` pageable).
+1. **Zero-Copy Pre-Packed Loader & `PinnedExpertPool` (`scripts/03_async_engine.py`)**
+   Keeps only Layers `0-1` experts and shared attention/norm/router parameters on GPU, storing all `14 x 64` experts of `L2-L15` in contiguous page-locked host RAM (`cuMemHostAlloc`). Supports both lossless **`bf16`** (`12.00 MiB/expert`, `10.50 GiB` total) and symmetric per-row **`int8`** transport (`6.01 MiB/expert`, `5.26 GiB` total with vectorized GPU dequantization via isolated `StreamStagingBuffers`). After an initial `safetensors` pack build, subsequent launches stream pre-packed binary slabs straight into pinned DDR5 and GPU VRAM (`7.07-7.53s` BF16 / `3.30s` INT8).
 
-2. **`ScoutNet` Early-Layer Lookahead Predictor (`scripts/02_train_scout.py`)**
-   Wired to Layer 3's residual output via a forward hook, `ScoutNet` (`1,447,168` parameters, `5.52 MB` in FP32) scores all 64 experts across Layers 4 through 15 in a single `79.90 us` pass:
+2. **3-Stage Lookahead Cascade (`L1 ScoutNet` -> `L6 MidGuard` -> `L11 DriftGuard`, `scripts/02_train_scout.py`)**
+   Multi-tap predictors (`WideLinearSkip`: `LayerNorm -> GELU bottleneck + linear router skip`, trained with Gaussian activation noise and `pos_weight=1.35` on `~24.2K` multi-domain tokens) progressively refresh routing manifests down the transformer stack:
    ```text
-   Layer 3 Hidden State [B, 2048]
-     -> LayerNorm(2048) -> Linear(2048, 512) -> GELU -> Dropout(0.15) -> Linear(512, 768)
-     -> Reshape [B, 12, 64]  (independent multi-label logits via BCEWithLogitsLoss)
+   Layer 1  (h1)  ──► ScoutNet    (3.72M params, 85.6 us) ──► Initial L2..L15 predictions (queues L2, L3)
+   Layer 6  (h6)  ──► MidGuard    (2.04M params, 70.4 us) ──► Cosine drift check -> fuses L8..L15 prior
+   Layer 11 (h11) ──► DriftGuard  (1.26M params, 71.6 us) ──► Cosine drift check -> fuses L13..L15 prior
    ```
-   Trained in `3.86s` on `10,164` harvested hidden-state/routing pairs across 62 multi-domain sequences (sequence-aware split: `8,860` train / `1,304` validation), `ScoutNet` achieves `80.42%` Recall@8, `91.46%` Recall@12, and `95.53%` Recall@16 (compared against `23.25%` / `32.42%` / `40.59%` for static frequency baselines).
+   Offline sequence-aware validation Recall (`L2..L15`):
+   - Static Frequency Baseline: `26.15%` R@8 | `35.26%` R@12 | `43.74%` R@16 (`Base`)
+   - `ScoutNet` Only (`L1` Tap): `78.49%` R@8 | `89.84%` R@12 | `94.36%` R@16 (`Base`)
+   - **Full 3-Stage Cascade (`L1+L6+L11`)**: **`83.36%` R@8 | `93.65%` R@12 | `96.82%` R@16** (`Base`), reaching **`94.54%` R@12** after `MidGuard` and **`96.56%` R@12 (`98.66%` R@16)** on `L13-L15` after `DriftGuard` (`93.44%` R@12 / `96.82%` R@16 overall on `Instruct`).
 
    ![ScoutNet Training Metrics](assets/scout_training_metrics.png)
 
-3. **Confidence-Gated `PreGateCoordinator` and Unified `VRAMExpertCache`**
-   Each offloaded layer (`L4-L15`) maintains a fixed-size `LayerSlotCache` (`[K, 3072, 2048]`, `bfloat16`) with LRU eviction and Belady's MIN ascending order for prefill. Launching blindly for all `K` predicted experts causes severe cache thrashing when routing confidence is diffuse. `PreGateCoordinator` therefore filters `ScoutNet` probabilities with confidence gating (`PREFETCH_PROB_THRESH = 0.45`, capped at `min(K, PREFETCH_MAX_K)` with `PREFETCH_MAX_K = 8`) and dispatches non-blocking H2D transfers onto `prefetch_stream`, synchronized per layer through lightweight `torch.cuda.Event` markers.
+3. **2-Tier Segmented LRU (`SLRU`) & Split Contiguous Buffers (`LayerSlotCache`)**
+   Separates each layer's `K` GPU slots into contiguous `[K, 2*inter, hidden]` (`gate_up_buf`) and `[K, hidden, inter]` (`down_buf`) tensors managed by a Protected Hot Spine (`protected_cap = K // 2`, immune to speculative overwrite) and a Probation Queue (`probation_cap = K - K // 2`) for unverified prefetches. This prevents diffuse lookahead bursts from evicting persistently active stem experts.
 
-4. **`DriftGuard` Deep-Layer Micro-Refiner (`Layer 11 -> L13-L15`)**
-   Residual updates and attention mixing between Layer 4 and Layer 11 shift token representations, reducing `ScoutNet` Recall@12 in Layers 13-15 (`84.34%` offline validation on reference prompts; `81.52%` decode cache hit rate at `K=16`). `DriftGuard` (`577,984` parameters) inspects cosine similarity between Layer 3 and Layer 11 hidden states; whenever `cos_sim(h_3, h_11) < 0.3297` (calibrated validation median), it issues targeted corrective async prefetches for `L13-L15`. In offline validation on deep layers, `DriftGuard` lifts `R@12` from `84.34%` to `91.16%` (`92.18%` fused) and `R@16` from `90.72%` to `95.52%` (`96.41%` fused).
+4. **Sliding-Horizon DMA Pacing (`PREFETCH_HORIZON = 2`)**
+   Instead of saturating the single GPU H2D Copy Engine with a 14-layer speculative burst at Layer 1, `PreGateCoordinator` stages only `[L2, L3]` at Layer 1 and enqueues Layer `L+2` *after* Layer `L` resolves any demand misses and queues its compute kernels. Layers `L8..L15` hold until `L6 MidGuard` executes and `L13..L15` hold until `L11 DriftGuard` executes, preventing wasted double-transfers while keeping `prefetch_stream` clear for urgent misses.
+
+5. **Exact-Kernel Decode & Prefill Execution (`PreGateExpertsModule`)**
+   - **Single-Token Decode (`T = 1`):** Gathers the 8 active expert slices into contiguous `[8, ...]` views and executes `torch.bmm` + `.view(1, 8, H).sum(dim=1)` matching `OLMoE`'s native `batched_mm` accumulation order.
+   - **Multi-Token Prefill (`T > 1`):** Bypasses speculative decode prefetching (eliminating TTFT bloat) and executes `F.grouped_mm` directly if all active experts fit within `K`, or chunked `F.grouped_mm` accumulated in `float32` while preserving the `SLRU` hot spine.
 
 ---
 
 ## Benchmark & Ablation Studies
 
-All benchmarks were executed across **4 independent cycles** in isolated CUDA worker subprocesses (`scripts/04_benchmark.py --cycles 4`) over identical prompts (`320` generated tokens/cycle, re-seeded cache state before each cycle) on both `allenai/OLMoE-1B-7B-0924` (Base) and `allenai/OLMoE-1B-7B-0924-Instruct` (Instruct). Unmodified Stock resident execution provides the compute ceiling at `13.03 GiB` allocated / `13.91 GiB` reserved VRAM (`73.07 ± 0.78 tok/s` overall, `37.4 ± 4.1 ms` TTFT on Base; `71.58 ± 1.02 tok/s`, `38.0 ± 3.7 ms` TTFT on Instruct).
+All benchmarks ran across **4 independent cycles** in isolated CUDA worker subprocesses ([`scripts/04_benchmark.py`](scripts/04_benchmark.py) `--cycles 4`) on identical prompts (`320` generated tokens per cycle, re-seeded cache state before each cycle) on both `allenai/OLMoE-1B-7B-0924` (Base) and `allenai/OLMoE-1B-7B-0924-Instruct` (Instruct).
 
 ### PCIe Host-to-Device Bandwidth Probe
 
-Measured directly between DDR5 system RAM and RTX 5080 GDDR7 over active PCIe Gen 5 x16:
+Measured directly between DDR5 system RAM and RTX 5080 GDDR7:
 
 | Transfer Size | Pageable Latency | Pageable Bandwidth | Pinned DDR5 Latency | Pinned DDR5 Bandwidth |
 | :--- | ---: | ---: | ---: | ---: |
-| `12 MiB` (1 expert slice) | `0.368 ms` | `34.16 GB/s` | `0.327 – 0.349 ms` | `36.03 – 38.44 GB/s` |
-| `192 MiB` (16-expert burst) | `7.860 – 7.957 ms` | `25.30 – 25.61 GB/s` | `4.247 – 4.306 ms` | `46.75 – 47.41 GB/s` |
+| `12 MiB` (1 expert slice) | `0.368 ms` | `34.17 - 34.20 GB/s` | `0.331 - 0.361 ms` | `34.89 - 38.06 GB/s` |
+| `192 MiB` (16-expert burst) | `7.663 - 7.833 ms` | `25.70 - 26.27 GB/s` | `5.394 - 6.065 ms` | `33.20 - 37.33 GB/s` |
 
-### Table 1A: Base Model (`OLMoE-1B-7B-0924`) — Stock vs. 4-Way Ablation (`K = 16`, 4 Cycles)
+### Table 1A: Base Model (`OLMoE-1B-7B-0924`) — Stock vs. 4-Way Ablation (`K = 16`, `L2-L15` Offloaded, 4 Cycles)
 
 | Configuration | Peak VRAM (GiB) | TTFT (ms) | Decode Hit (%) | L13-15 Hit (%) | Exposed Stall (ms/tok) | Decode Speed (tok/s) | Overall Speed (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stock OLMoE (Resident VRAM)* | 13.91 | 37.4 ± 4.1 | 100% resident | 100% resident | 0.00 | 75.14 ± 0.47 | 73.07 ± 0.78 |
-| Naive Sync Offload | 6.43 | 270.6 ± 5.3 | 0.00% | 0.00% | 24.25 | 28.16 ± 0.13 | 25.48 ± 0.19 |
-| Static Popularity Cache | 6.43 | 229.0 ± 5.7 | 67.40% | 67.94% | 9.11 | 42.02 ± 0.52 | 36.95 ± 0.59 |
-| PreGate (ScoutNet Only) | 6.43 | 235.8 ± 3.3 | 84.54% | 81.52% | 9.47 | 37.06 ± 0.24 | 33.01 ± 0.25 |
-| PreGate (Full Triple-AI) | 6.43 | 235.3 ± 2.9 | 85.30% | 84.58% | 9.30 | 36.42 ± 0.27 | 32.51 ± 0.27 |
+| Stock OLMoE (Resident VRAM)* | 13.91 | 37.6 ± 4.2 | 100% resident | 100% resident | 0.00 | 74.31 ± 0.66 | 72.28 ± 0.96 |
+| Naive Sync Offload | 5.32 | 204.4 ± 4.4 | 0.00% | 0.00% | 27.59 | 24.29 ± 0.00 | 22.86 ± 0.04 |
+| Static Popularity Cache | 5.32 | 183.2 ± 4.8 | 68.73% | 70.21% | 10.00 | 42.01 ± 0.14 | 38.00 ± 0.22 |
+| PreGate (`ScoutNet` Only) | 5.32 | 180.7 ± 1.2 | 84.92% | 81.71% | 7.11 | 42.88 ± 0.23 | 38.73 ± 0.22 |
+| PreGate (Full 3-Stage Cascade) | 5.32 | 180.3 ± 1.0 | 87.01% | 87.86% | 6.48 | 42.34 ± 0.18 | 38.30 ± 0.15 |
 
-*\*Reference compute ceiling with all 64 experts per layer resident in VRAM (load time `7.20s`, `320/320` reference tokens). All offloaded Base runs at `K=16` match `219/320` (`68.4%`) greedy Stock tokens (`grouped_mm` vs. eager accumulation).*
+*\*Stock resident baseline allocates `13.03 GiB` / reserves `13.91 GiB` (`6.26s` load). PreGate BF16 `K=16` reserves `5.32 GiB` (`5.18 GiB` alloc, `-61.8%` VRAM), loads in `7.38s` (`prepacked`), hides `97.76%` of async DMA, and matches **`320/320` (`100.00%`)** greedy baseline tokens.*
 
-### Table 1B: Instruct Model (`OLMoE-1B-7B-0924-Instruct`) — Stock vs. 4-Way Ablation (`K = 16`, 4 Cycles)
+### Table 1B: Instruct Model (`OLMoE-1B-7B-0924-Instruct`) — Stock vs. 4-Way Ablation (`K = 16`, `L2-L15` Offloaded, 4 Cycles)
 
 ![PreGate Instruct Systems Evaluation](assets/pregate_benchmark_results_instruct.png)
 
 | Configuration | Peak VRAM (GiB) | TTFT (ms) | Decode Hit (%) | L13-15 Hit (%) | Exposed Stall (ms/tok) | Decode Speed (tok/s) | Overall Speed (tok/s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Stock OLMoE-Instruct (Resident)* | 13.91 | 38.0 ± 3.7 | 100% resident | 100% resident | 0.00 | 73.60 ± 1.04 | 71.58 ± 1.02 |
-| Naive Sync Offload | 6.43 | 279.9 ± 3.5 | 0.00% | 0.00% | 24.34 | 27.85 ± 0.25 | 25.15 ± 0.24 |
-| Static Popularity Cache | 6.43 | 230.7 ± 4.7 | 61.75% | 62.63% | 10.37 | 40.96 ± 0.28 | 36.14 ± 0.32 |
-| PreGate (ScoutNet Only) | 6.43 | 238.1 ± 1.3 | 84.27% | 80.70% | 10.15 | 35.84 ± 0.23 | 32.01 ± 0.22 |
-| PreGate (Full Triple-AI) | 6.43 | 239.0 ± 3.6 | 85.20% | 84.40% | 10.09 | 35.23 ± 0.32 | 31.52 ± 0.32 |
+| Stock OLMoE-Instruct (Resident)* | 13.91 | 37.2 ± 2.9 | 100% resident | 100% resident | 0.00 | 74.44 ± 0.23 | 72.42 ± 0.45 |
+| Naive Sync Offload | 5.32 | 206.5 ± 4.6 | 0.00% | 0.00% | 27.63 | 24.34 ± 0.05 | 22.89 ± 0.09 |
+| Static Popularity Cache | 5.32 | 182.0 ± 5.0 | 61.27% | 63.64% | 11.88 | 38.87 ± 0.10 | 35.47 ± 0.19 |
+| PreGate (`ScoutNet` Only) | 5.32 | 181.5 ± 1.0 | 86.25% | 83.29% | 7.19 | 41.90 ± 0.19 | 37.92 ± 0.13 |
+| PreGate (Full 3-Stage Cascade) | 5.32 | 182.3 ± 1.6 | 87.92% | 88.23% | 6.62 | 41.41 ± 0.21 | 37.49 ± 0.20 |
 
-*Greedy Stock token parity on Instruct: **`309/320` (`96.6%`)** across all offloaded configs (`12.79s` load time vs. `5.79s` Stock).*
+*PreGate BF16 `K=16` Instruct matches **`320/320` (`100.00%`)** greedy Stock tokens (`7.13s` load time vs. `6.28s` Stock), reduces exposed PCIe stall by `44.3%` below Static Popularity (`6.62 vs. 11.88 ms/tok`), and improves `L13-15` hit rates by `+24.59` percentage points over Static (`+4.94` points over `ScoutNet` alone).*
 
-*Key Systems Finding:* Lookahead prefetching consistently improves cache hit rates (`+17.90` percentage points on Base and `+23.45` percentage points on Instruct over Static Popularity overall; `+3.06` and `+3.70` points in `L13-L15` from `DriftGuard` over `ScoutNet` alone), while hiding `98.67%–98.84%` of scheduled async prefetch wait time (`28.04–28.52 ms` wait vs. `2,109.95–2,469.02 ms` async DMA). However, on a single-H2D-copy-engine GeForce GPU over PCIe Gen 5 x16, concurrent speculative prefetches contend with foreground cache-miss copies on the same hardware copy engine (`2,901 ms` exposed miss DMA for PreGate's `~4,445` misses vs. `2,869 ms` for Static Popularity's `~9,858` uncontended misses on Base), and Python/WDDM host-sync calls (`top_k.cpu()`, `cos_sim.item()`, per-layer `tolist()`) allow `Static Popularity Cache` (`36.95` Base / `36.14 tok/s` Instruct) to retain an end-to-end throughput edge over `Full Triple-AI` (`32.51` / `31.52 tok/s`) at `K=16`.
+### Table 2: VRAM-Throughput Pareto Sweep & Architecture Progression (`4 Cycles`)
 
-### Table 2: VRAM-Throughput Pareto Sweep (`Full Triple-AI`, 4 Cycles)
+| Model | K Slots | VRAM Alloc (GiB) | VRAM Reserved (GiB) | TTFT (ms) | Decode Hit (%) | L13-15 Hit (%) | PCIe Stall (ms/tok) | Decode Speed (tok/s) | Overall Speed (tok/s) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base | 8 | 3.86 | 4.01 | 241.7 ± 2.0 | 63.93% | 65.00% | 12.30 | 34.14 ± 0.14 | 30.62 ± 0.14 |
+| Base | 12 | 4.52 | 4.67 | 204.0 ± 0.6 | 80.68% | 81.73% | 8.35 | 39.04 ± 0.14 | 35.15 ± 0.11 |
+| Base | 16 | 5.18 | 5.32 | 180.3 ± 1.0 | 87.01% | 87.86% | 6.48 | 42.34 ± 0.18 | 38.30 ± 0.15 |
+| Base | 24 | 6.49 | 6.63 | 149.6 ± 1.4 | 91.81% | 92.49% | 4.22 | 47.38 ± 0.22 | 43.19 ± 0.22 |
+| Instruct | 8 | 3.86 | 4.01 | 244.6 ± 1.4 | 65.06% | 66.11% | 11.93 | 34.40 ± 0.13 | 30.79 ± 0.12 |
+| Instruct | 12 | 4.52 | 4.67 | 205.4 ± 0.8 | 81.94% | 82.96% | 8.32 | 39.02 ± 0.16 | 35.10 ± 0.12 |
+| Instruct | 16 | 5.18 | 5.32 | 182.3 ± 1.6 | 87.92% | 88.23% | 6.62 | 41.41 ± 0.21 | 37.49 ± 0.20 |
+| Instruct | 24 | 6.49 | 6.63 | 148.3 ± 0.9 | 92.07% | 92.41% | 4.38 | 46.23 ± 0.28 | 42.28 ± 0.25 |
 
-| Model | K Slots | VRAM Alloc (GiB) | VRAM Reserved (GiB) | TTFT (ms) | Decode Hit (%) | L13-15 Hit (%) | PCIe Stall (ms/tok) | Overall Speed (tok/s) |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Base | 8 | 5.16 | 5.30 | 264.0 ± 3.4 | 69.76% | 68.21% | 16.59 | 27.37 ± 0.20 |
-| Base | 12 | 5.72 | 5.87 | 248.7 ± 2.9 | 80.21% | 78.97% | 11.88 | 30.39 ± 0.14 |
-| Base | 16 | 6.28 | 6.43 | 235.3 ± 2.9 | 85.30% | 84.58% | 9.30 | 32.51 ± 0.27 |
-| Base | 24 | 7.41 | 7.55 | 212.6 ± 2.9 | 90.77% | 90.50% | 6.18 | 35.91 ± 0.31 |
-| Instruct | 8 | 5.16 | 5.30 | 269.7 ± 1.2 | 72.09% | 70.37% | 16.53 | 26.73 ± 0.16 |
-| Instruct | 12 | 5.72 | 5.87 | 253.4 ± 2.5 | 81.12% | 80.22% | 12.72 | 29.39 ± 0.20 |
-| Instruct | 16 | 6.28 | 6.43 | 239.0 ± 3.6 | 85.20% | 84.40% | 10.09 | 31.52 ± 0.32 |
-| Instruct | 24 | 7.41 | 7.55 | 212.7 ± 1.4 | 90.03% | 89.54% | 6.65 | 34.89 ± 0.17 |
+**Transport Option (`--transport int8`):** On Base (`K=16`), symmetric per-row `int8` transport cuts the pinned DDR5 warehouse by **`50%` (`10.50 -> 5.26 GiB`)**, loads from pre-packed cache in **`3.30s`**, reserves `5.38 GiB` VRAM, overlaps `98.9%` of async DMA, and runs `33.66 tok/s` (`85.92%` decode hit, `213/320` exact BF16 greedy tokens; WikiText-2 PPL delta `-0.0035` in `L4-15` offline validation).
 
 ### Table 3: 105-Prompt Multi-Domain Instruct Evaluation (`OLMoE-1B-7B-0924-Instruct`, `K = 16`)
 
-Across 105 standalone prompts spanning 10 domains (`47,612` total tokens generated via [`scripts/07_eval_105.py`](scripts/07_eval_105.py); full breakdown in [`results/eval_105_report.md`](results/eval_105_report.md)), PreGate completes every generation with `0` runtime anomalies (`empty_reply`, `whitespace_flood`, `role_leak`, `line_repeat_loop`, or `hit_max_tokens`):
+Across 105 standalone prompts spanning 10 domains (`51,964` total generated tokens via [`scripts/07_eval_105.py`](scripts/07_eval_105.py); domain breakdown in [`results/eval_105_report.md`](results/eval_105_report.md)), PreGate completes every response with `0` runtime anomalies:
 
 | Metric | Value | Notes |
 | :--- | ---: | :--- |
-| Prompts / Generated Tokens | `105 / 47,612` | `1,662.4s` total wall time (`1,660.27s` active decode) |
-| Mean Decode Throughput | `28.68 tok/s` | Peak domain throughput `31.20 tok/s` (Mathematics) |
-| Mean Decode Cache Hit Rate (`L4-L15`) | `84.02%` | Domain range `81.09%` (Law) to `87.35%` (Mathematics) |
-| Mean Deep-Layer Hit Rate (`L13-L15`) | `81.72%` | Domain range `77.91%` to `85.94%` |
-| Aggregate Async Prefetch DMA Overlap | `99.65%` | `424,474.2 ms` scheduled DMA vs. `1,490.54 ms` exposed wait (`99.44%–99.76%` per prompt) |
-| Max Peak Reserved VRAM | `6.69 GiB` | Mean `6.61 GiB` across long multi-turn contexts |
+| Prompts / Generated Tokens | `105 / 51,964` | `1,396.6s` total wall time (up to `1,171` tokens per prompt) |
+| Mean Throughput | `37.30 tok/s` | Peak domain throughput `40.35 tok/s` (Mathematics) |
+| Mean Decode Cache Hit Rate (`L2-L15`) | `86.39%` | Domain range `83.40%` (Creative Writing) to `89.36%` (Mathematics) |
+| Mean Deep-Layer Hit Rate (`L13-L15`) | `86.36%` | Domain range `81.75%` to `90.02%` |
+| Aggregate Async Prefetch DMA Overlap | `98.65%` | `596,023.4 ms` scheduled DMA vs. `8,050.41 ms` exposed wait |
+| Max Peak Reserved VRAM | `5.54 GiB` | `-60.2%` below Stock `13.91 GiB` across all 105 long-context runs |
 
 ---
 
 ## Future Applications & Scaling Roadmap
 
-1. **Eliminating WDDM Host Round-Trips via Device-Side Cache Indexing:** Moving LRU lookup, hit bitmasks, and confidence-threshold selection into custom Triton/CUDA kernels or CUDA Graphs removes the `top_k.cpu()` and `cos_sim.item()` host synchronizations, unlocking the full latency advantage of `85-91%` cache hit rates even on PCIe Gen 5 links.
-2. **70B-120B Consumer Serving on 16-24 GB GPUs:** With expert weights residing primarily in pinned DDR5 (`64-128 GB`) and a bounded `K`-slot hot cache in VRAM, lookahead routing predictability allows large sparse MoE models (e.g., Mixtral-8x22B or Qwen-MoE variants) to serve interactively on workstation hardware where resident execution is physically impossible.
-3. **HBM-to-CXL and Three-Tier NVMe Offloading:** Extending `PinnedExpertPool` across NUMA-local CXL 3.0 memory expanders and `io_uring`/GPUDirect Storage NVMe backing tiers pairs naturally with layer-wise lookahead windows, especially over slower PCIe Gen 3/4 risers or networked interconnects where each saved miss eliminates `0.5-1.5 ms` per expert slice.
-4. **Joint Speculative Decoding and Batch Prefetching:** Running speculative draft verification batches of `4-8` tokens enables amortized single-DMA prefetches over shared hot experts across adjacent verification positions.
+1. **Zero-Sync CUDA Graphs & Device-Side Cache Indexing:** Moving SLRU slot lookups, hit bitmasks, and cascade thresholds into custom Triton/CUDA kernels removes the remaining `~0.73 ms/tok` Python/D2H round-trips (`masked_idx.cpu()`, `cos_sim.item()`), letting `Full 3-Stage Cascade` overtake `ScoutNet Only` end-to-end throughput directly (`+0.63 ms/tok` saved PCIe stall is currently masked by host sync).
+2. **70B-120B Consumer Workstation Serving on 16-24 GB GPUs:** With `L2..L_max` expert pools pinned in DDR5 (`64-128 GB`) and a bounded `K`-slot GPU hot cache, lookahead routing predictability allows large sparse MoE models (e.g., Qwen-MoE or Mixtral-8x22B scale) to execute interactively where resident VRAM loads hit `OutOfMemoryError`.
+3. **Three-Tier HBM -> CXL/DDR5 -> NVMe Offloading:** Pairing `PreGateCoordinator` horizon windows across CXL 3.0 memory expanders and `io_uring`/GPUDirect Storage NVMe backing tiers scales cleanly when prefetch lookahead stays proportional to storage latency.
+4. **Joint Speculative Decoding & Batch Prefetching:** Running draft-token verification batches of `4-8` tokens enables amortized single-DMA expert transfers over shared active experts across adjacent draft positions.
 
 ---
 
 ## Honest Engineering Limitations
 
-* **Verified Hardware Testbed & PCIe Contention Disclosure:** All benchmarks were captured on an **NVIDIA GeForce RTX 5080** (`16303 MiB`, Blackwell `sm_120`, CUDA 13.5 UMD), **AMD Ryzen 7 9800X3D**, and **32 GiB (`2 x 16 GiB`) G.SKILL DDR5-6000** connected via native **PCIe Gen 5 x16** (`pcie_gen_current=5`, `pcie_gen_max=5`, `pcie_width=16`, measuring `46.75–47.41 GB/s` pinned burst). Because consumer GeForce GPUs expose a single hardware H2D Copy Engine and Windows WDDM requires CPU-GPU synchronization (`top_k.cpu()`, `cos_sim.item()`, per-layer `.tolist()`), speculative `prefetch_stream` transfers contend with unpredicted synchronous misses, causing `Static Popularity Cache` (`36.95` Base / `36.14 tok/s` Instruct) to outperform `Full Triple-AI` (`32.51` / `31.52 tok/s`) at `K=16` on PCIe Gen 5 despite `17.9–23.5%` lower cache hit rates.
-* **Prefill / TTFT Overhead (`~6.3x` vs. Stock):** Multi-token prompt prefills touch broad expert subsets (`30.0–30.2%` prefill hit rate at `K=16`), increasing Time-To-First-Token from `37.4–38.0 ms` (Stock resident) to `235.3–239.0 ms` (`212.6–212.7 ms` at `K=24`).
-* **Kernel Accumulation Precision (`grouped_mm` vs. `F.linear`):** `transformers 5.24.1` defaults `OLMoE` to CUTLASS `grouped_mm` on Blackwell, whereas `PreGateExpertsModule` executes `F.linear` + `index_add_` (matching OLMoE's eager implementation) to avoid empty-bin `grouped_mm` overhead during single-token `S=8` cache lookups. Even on unmodified resident `OLMoE`, `eager` vs. `grouped_mm` agrees on `170/320` Base tokens due to 1-ULP `bfloat16` rounding on narrow logit margins. Across 4-cycle evaluation, PreGate matches `219/320` (`68.4%`) greedy Base tokens and `309/320` (`96.6%`) greedy Instruct tokens against the unmodified Stock baseline.
-* **Host Commit Constraints on 32 GB Systems:** Pinning `9.00 GiB` of expert weights via `cuMemHostAlloc` alongside WDDM VRAM mirror allocations places process Private Commit around `21.7–24.2 GiB` (`~14 GiB` RSS); `scripts/03_async_engine.py` uses `init_empty_weights()` + `safetensors.safe_open` zero-copy streaming plus automatic per-layer pageable DDR5 fallback if host pinned quota tightens.
+* **Hardware Testbed Disclosure:** All benchmarks were captured on an **NVIDIA GeForce RTX 5080** (`16303 MiB`, Blackwell `sm_120`), **AMD Ryzen 7 9800X3D**, and **32 GiB DDR5-6000** (`pcie_gen_current=5, pcie_width=16`, `33.20-37.33 GB/s` 192 MiB pinned burst). Slower PCIe links (`Gen 4 x8` / `Gen 3` risers) reduce raw H2D bandwidth proportionally and amplify the value of higher `K` or `--transport int8`.
+* **Batch-Size Sparsity Collapse:** At `batch_size = 1`, `top-8` routing touches `12.5%` of each layer (`8/64`). At large serving batch sizes (`>= 32`), the union of active experts per step approaches `100%`, saturating PCIe bandwidth regardless of prediction accuracy. PreGate targets low-batch local serving and high-sparsity MoEs.
+* **Single Copy Engine & Cascade Overhead:** Because GeForce GPUs expose one hardware H2D Copy Engine and Python hooks trigger small D2H syncs (`masked_idx.cpu()`, `cos_sim.item()`), enabling `MidGuard` (`L6`) + `DriftGuard` (`L11`) lowers exposed PCIe stall (`6.48 vs. 7.11 ms/tok` Base) and boosts `L13-15` hit rate (`+6.15%`), while adding `+0.60 ms/tok` Python/GPU guard overhead (`38.30 vs. 38.73 tok/s` overall at `K=16`).
+* **Prefill / TTFT Trade-off:** Multi-token prompt prefills touch broad expert subsets (`~27%` prefill hit rate at `K=16`), increasing Time-To-First-Token from `37.2-37.6 ms` (Stock resident) to `180.3-182.3 ms` at `K=16` (`148.3-149.6 ms` at `K=24`).
 
 ---
 
@@ -135,7 +143,7 @@ Across 105 standalone prompts spanning 10 domains (`47,612` total tokens generat
 
 ### 1. Environment Setup
 
-Requires Python 3.11+, an NVIDIA GPU with CUDA 13 (`torch>=2.14.0` for Blackwell `sm_120`), and sufficient RAM to pin `9.00 GiB` (`32 GiB` DDR5 recommended).
+Requires Python 3.11+, an NVIDIA GPU with CUDA 13 (`torch>=2.14.0` for Blackwell `sm_120`), and sufficient RAM to pin `10.50 GiB` BF16 (or `5.26 GiB` INT8 via `--transport int8`; `32 GiB` DDR5 recommended).
 
 ```bash
 git clone https://github.com/makkaraayush/PreGate.git
@@ -146,36 +154,38 @@ python -m venv venv
 .\venv\Scripts\Activate.ps1
 # Linux: source venv/bin/activate
 
-# Install PyTorch CUDA 13 wheel + dependencies:
 pip install --pre torch --index-url https://download.pytorch.org/whl/cu130
 pip install -r requirements.txt
 ```
 
-### 2. Four-Stage Execution Pipeline
+### 2. Execution Pipeline
 
 ```bash
-# Stage 1: Inspect OLMoE module shapes and harvest Layer 3 states + L4-L15 routing labels (~19s)
-python scripts/01_inspect_and_harvest.py
+# Stage 1: Harvest Layer 1/6/11 hidden states + L2-L15 routing labels (~7s)
+python scripts/01_inspect_and_harvest.py --model both
 
-# Stage 2: Train ScoutNet on harvested routing traces & plot training curves (~4s)
-python scripts/02_train_scout.py
+# Stage 2: Train 3-Stage Lookahead Cascade (ScoutNet L1 + MidGuard L6 + DriftGuard L11, ~15s)
+python scripts/02_train_scout.py --model base
+python scripts/02_train_scout.py --model instruct
 
-# Stage 3: Calibrate DriftGuard at Layer 11 and verify zero-copy streaming async engine
-python scripts/03_async_engine.py          # pass --recalibrate to force DriftGuard retraining
+# Stage 3: Verify async engine, build pre-packed cache, and check 100% Stock token parity
+python scripts/03_async_engine.py --model base       # optional: --transport int8
+python scripts/03_async_engine.py --model instruct
 
 # Stage 4: Run PCIe bandwidth probe, 4-way ablation (K=16), and Pareto sweep (K=8..24)
-python scripts/04_benchmark.py             # pass --plot-only to regenerate plots from results/benchmark_results.json
+python scripts/04_benchmark.py --model base --cycles 4
+python scripts/04_benchmark.py --model instruct --cycles 4
 
-# Stage 5: Launch interactive chat with live VRAM/RAM/expert telemetry or compare vs. regular OLMoE
-python scripts/05_chat.py --model auto --k 16
-python scripts/05_chat.py --compare --k 16 --prompt "Explain asynchronous CUDA streams:"
+# Stage 5: Interactive streaming chat with live telemetry or Stock vs. PreGate comparison
+python scripts/05_chat.py --model auto --k 16 --transport bf16
+python scripts/05_chat.py --model instruct --compare --k 16 --prompt "Explain asynchronous CUDA streams:"
 
-# Stage 6: Launch local Web UI (streaming chat, model switcher, live telemetry, and comparison)
+# Stage 6: Local Web UI (SSE streaming chat, model/K/transport switcher, live telemetry, compare tab)
 python scripts/06_ui.py --model auto --port 7860 --k 16
-# Or double-click launch_ui.bat on Windows (optional arg: launch_ui.bat 24)
+# Or double-click launch_ui.bat on Windows
 
-# Stage 7: Run 105-prompt multi-domain Instruct routing & telemetry benchmark
-python scripts/07_eval_105.py --k 16
+# Stage 7: 105-prompt multi-domain Instruct stress test & domain routing analysis
+python scripts/07_eval_105.py --model instruct --k 16
 ```
 
 ### Repository Structure
@@ -200,33 +210,13 @@ PreGate/
 │   ├── pregate_benchmark_results_instruct.png
 │   ├── scout_training_metrics.png
 │   └── scout_training_metrics_instruct.png
-├── checkpoints/                          # gitignored (*.pt)
+├── checkpoints/                          # gitignored (*.pt, *.bin, *.safetensors)
 ├── .gitignore
 ├── launch_ui.bat
 ├── LICENSE
 ├── README.md
 └── requirements.txt
 ```
-
-| File | Description |
-| :--- | :--- |
-| `scripts/01_inspect_and_harvest.py` | Hooks `OLMoE-1B-7B-0924` Layer 3 hidden states and Layers 4-15 top-8 router decisions into `checkpoints/scout_dataset.pt`. |
-| `scripts/02_train_scout.py` | Trains 2-layer `ScoutNet` (`BCEWithLogitsLoss`, sequence-aware split) and renders `assets/scout_training_metrics.png`. |
-| `scripts/03_async_engine.py` | Zero-copy `safetensors` streaming loader, `PinnedExpertPool`, `VRAMExpertCache`, `PreGateCoordinator`, and `DriftGuard` calibration. |
-| `scripts/04_benchmark.py` | Subprocess-isolated PCIe bandwidth probe, 4-way architectural ablation (`K=16`), and Pareto frontier sweep (`K=8..24`). |
-| `scripts/05_chat.py` | Interactive streaming chat CLI with live VRAM/RAM/expert telemetry and Regular-vs-PreGate `--compare` runner. |
-| `scripts/06_ui.py` | Local Web UI (`http://127.0.0.1:7860`) with SSE chat streaming, live memory/cache/expert sidebar, and side-by-side comparator. |
-| `scripts/07_eval_105.py` | 105-prompt multi-domain Instruct benchmark measuring throughput, cache hit rates, async DMA overlap, anomaly checks, and domain routing cosine similarity. |
-| `launch_ui.bat` | One-click Windows launcher that opens `http://127.0.0.1:7860` and starts `scripts/06_ui.py`. |
-| `results/benchmark_results.json` | Raw 4-cycle machine-readable Stage 4 benchmark telemetry (`OLMoE-1B-7B-0924` Base). |
-| `results/benchmark_results_instruct.json` | Raw 4-cycle machine-readable Stage 4 benchmark telemetry (`OLMoE-1B-7B-0924-Instruct`). |
-| `results/eval_105_report.md` | Per-domain performance, cosine similarity, and audit findings from the 105-prompt Instruct benchmark (Table 3). |
-| `results/eval_105_results.json` | Raw machine-readable telemetry and outputs for all 105 Instruct prompts. |
-| `assets/pregate_benchmark_results.png` | 2x2 MLSys summary figure for Base (`4` cycles, `mean ± std`). |
-| `assets/pregate_benchmark_results_instruct.png` | 2x2 MLSys summary figure for Instruct (`4` cycles, `mean ± std`). |
-| `assets/scout_training_metrics.png` | Stage 2 `ScoutNet` convergence, Recall@K evaluation, and per-layer decay curves (Base). |
-| `assets/scout_training_metrics_instruct.png` | Stage 2 `ScoutNet` convergence, Recall@K evaluation, and per-layer decay curves (Instruct). |
-| `requirements.txt` | Python package dependencies. |
 
 ---
 

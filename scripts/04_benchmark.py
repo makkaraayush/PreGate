@@ -619,8 +619,8 @@ def generate_benchmark_plot(data: dict[str, Any], plot_path: str) -> None:
     ax.set_ylabel("Decode Cache Hit Rate (%)", fontsize=10.5, fontweight="bold")
     ax.set_title(f"B. Layer-by-Layer Cache Hit Rate (L{layers[0]} -> L{layers[-1]})", fontsize=11.5, fontweight="bold")
     min_y = min(min(s_vals), min(c_vals), min(f_vals))
-    ax.set_ylim(max(20.0, min_y - 5.0), 100.0)
-    ax.legend(loc="lower left", fontsize=8.0)
+    ax.set_ylim(max(20.0, min_y - 16.0), 100.0)
+    ax.legend(loc="lower right", fontsize=8.0, ncol=1, framealpha=0.92)
 
     # Panel C: VRAM-Throughput Pareto Sweep (K=8, 12, 16, 24) vs Stock Baseline
     ax = axes[1, 0]

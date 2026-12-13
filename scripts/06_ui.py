@@ -533,10 +533,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </label>
         <label>VRAM Slots (K):
           <select id="k-select" onchange="reloadK()">
-            <option value="8">K = 8 (~4.2 GiB)</option>
-            <option value="12">K = 12 (~4.7 GiB)</option>
-            <option value="16" selected>K = 16 (~5.3 GiB)</option>
-            <option value="24">K = 24 (~6.4 GiB)</option>
+            <option value="8">K = 8 (~4.01 GiB)</option>
+            <option value="12">K = 12 (~4.67 GiB)</option>
+            <option value="16" selected>K = 16 (~5.32 GiB)</option>
+            <option value="24">K = 24 (~6.63 GiB)</option>
           </select>
         </label>
         <label>Transport:
