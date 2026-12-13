@@ -7,8 +7,8 @@ Usage:
 Features:
   - ChatGPT-style streaming UI powered by ThreadingHTTPServer + Server-Sent Events (SSE)
   - Live telemetry sidebar: VRAM allocated/reserved vs. 14.41 GiB OLMoE baseline,
-    9.00 GiB Pinned DDR5 pool & host RSS/commit, Decode Cache Hit %, Deep L13-15 Hit %,
-    Async DMA Overlap %, DriftGuard triggers, and Layer L04-L15 expert activation maps
+    Pinned DDR5 pool & host RSS/commit, Decode Cache Hit %, Deep L13-15 Hit %,
+    Async DMA Overlap %, MidGuard/DriftGuard triggers, and Layer L02-L15 expert maps
   - Regular vs. PreGate Comparison tab: embeds Stage 4 evaluation plots + tables and
     supports live isolated side-by-side generation (safely unloads interactive engine
     before running the 14.41 GiB regular baseline so 16 GB VRAM never overflows).
@@ -35,7 +35,9 @@ from transformers import AutoTokenizer, StoppingCriteriaList, TextIteratorStream
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(REPO_ROOT, "assets")
-RESULTS_JSON_PATH = os.path.join(REPO_ROOT, "results", "benchmark_results.json")
+RESULTS_DIR = os.path.join(REPO_ROOT, "results")
+RESULTS_JSON_PATH = os.path.join(RESULTS_DIR, "benchmark_results.json")
+RESULTS_INSTRUCT_JSON_PATH = os.path.join(RESULTS_DIR, "benchmark_results_instruct.json")
 
 
 def _load_module(name: str, path: str):
@@ -53,12 +55,20 @@ chat_mod = _load_module("pregate_chat", os.path.join(SCRIPTS_DIR, "05_chat.py"))
 class EngineState:
     """Thread-safe holder managing the active PreGate runtime and safe unload/reload."""
 
-    def __init__(self, initial_k: int, initial_model: str = "auto") -> None:
+    def __init__(
+        self,
+        initial_k: int,
+        initial_model: str = "auto",
+        initial_transport: str = "bf16",
+        use_pack_cache: bool = True,
+    ) -> None:
         self.lock = threading.Lock()
         self.status: str = "loading"  # loading | ready | comparing | reloading | unloaded | error
         self.error: str | None = None
         self.k_slots: int = initial_k
         self.model_key: str = chat_mod.resolve_model_choice(initial_model, eng)
+        self.transport: str = initial_transport
+        self.use_pack_cache: bool = use_pack_cache
 
         self.tokenizer: AutoTokenizer | None = None
         self.model: Any = None
@@ -71,11 +81,17 @@ class EngineState:
         self.history: list[tuple[str, str]] = []
         self.last_stats: dict[str, Any] | None = None
 
-    def load(self, k_slots: int | None = None, model_key: str | None = None) -> None:
+    def load(
+        self,
+        k_slots: int | None = None,
+        model_key: str | None = None,
+        transport: str | None = None,
+    ) -> None:
         with self.lock:
             self._load_unlocked(
                 k_slots if k_slots is not None else self.k_slots,
                 model_key if model_key is not None else self.model_key,
+                transport if transport is not None else self.transport,
             )
 
     def unload(self) -> None:
@@ -100,7 +116,12 @@ class EngineState:
             torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
-    def _load_unlocked(self, k_slots: int, model_key: str | None = None) -> None:
+    def _load_unlocked(
+        self,
+        k_slots: int,
+        model_key: str | None = None,
+        transport: str | None = None,
+    ) -> None:
         try:
             self.status = "loading"
             self.error = None
@@ -109,6 +130,8 @@ class EngineState:
                 self.model_key = chat_mod.resolve_model_choice(model_key, eng)
             else:
                 eng.configure_model_variant(self.model_key)
+            if transport is not None:
+                self.transport = transport
             if self.model_key != prev_model:
                 self.tokenizer = None
             self.k_slots = k_slots
@@ -122,7 +145,7 @@ class EngineState:
                 )
 
             if self.tokenizer is None:
-                self.tokenizer = AutoTokenizer.from_pretrained(eng.MODEL_ID)
+                self.tokenizer = eng.load_pretrained_fast(AutoTokenizer, eng.MODEL_ID)
 
             drift_ckpt = torch.load(eng.DRIFT_CKPT_PATH, map_location="cpu", weights_only=True)
             model, coordinator, pinned_pool, vram_cache, hook_handles = eng.build_pregate_engine(
@@ -132,6 +155,8 @@ class EngineState:
                 enable_scout=True,
                 enable_drift_guard=True,
                 stateless_naive=False,
+                transport=self.transport,
+                use_pack_cache=self.use_pack_cache,
             )
             tracker = chat_mod.ExpertActivityTracker()
             tracker.attach(model)
@@ -173,9 +198,14 @@ class EngineState:
         pinned_gib = (
             self.pinned_pool.total_bytes / (1024**3) if self.pinned_pool is not None else 0.0
         )
+        bench_path = (
+            RESULTS_INSTRUCT_JSON_PATH
+            if self.model_key == "instruct" and os.path.exists(RESULTS_INSTRUCT_JSON_PATH)
+            else RESULTS_JSON_PATH
+        )
         bench = None
-        if os.path.exists(RESULTS_JSON_PATH):
-            with open(RESULTS_JSON_PATH, "r", encoding="utf-8") as f:
+        if os.path.exists(bench_path):
+            with open(bench_path, "r", encoding="utf-8") as f:
                 bench = json.load(f)
 
         instruct_ready = os.path.exists(
@@ -185,6 +215,7 @@ class EngineState:
             "status": self.status,
             "error": self.error,
             "k_slots": self.k_slots,
+            "transport": self.transport,
             "model_key": self.model_key,
             "instruct_ready": instruct_ready,
             "model_id": eng.MODEL_ID,
@@ -502,10 +533,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </label>
         <label>VRAM Slots (K):
           <select id="k-select" onchange="reloadK()">
-            <option value="8">K = 8 (~5.3 GiB)</option>
-            <option value="12">K = 12 (~5.9 GiB)</option>
-            <option value="16" selected>K = 16 (~6.4 GiB)</option>
-            <option value="24">K = 24 (~7.6 GiB)</option>
+            <option value="8">K = 8 (~4.2 GiB)</option>
+            <option value="12">K = 12 (~4.7 GiB)</option>
+            <option value="16" selected>K = 16 (~5.3 GiB)</option>
+            <option value="24">K = 24 (~6.4 GiB)</option>
+          </select>
+        </label>
+        <label>Transport:
+          <select id="transport-select" onchange="reloadK()">
+            <option value="bf16" selected>BF16 (Exact 100%)</option>
+            <option value="int8">INT8 (5.3G DDR5)</option>
           </select>
         </label>
         <label>Max Tokens:
@@ -572,7 +609,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <div id="m-dma-sub" class="stat-sub">--</div>
           </div>
           <div class="stat-box">
-            <div class="stat-label">DriftGuard Triggers</div>
+            <div class="stat-label">Cascade Guards (L6 / L11)</div>
             <div id="m-drift" class="stat-val">--</div>
             <div id="m-drift-sub" class="stat-sub">--</div>
           </div>
@@ -580,14 +617,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="card">
-        <h3 class="card-title">Top Active Experts (Layers 4-15)</h3>
+        <h3 class="card-title">Top Active Experts (Layers 2-15)</h3>
         <div id="expert-chips" class="expert-chips">
           <span class="stat-sub">Send a message to capture router expert activations.</span>
         </div>
       </div>
 
       <div class="card">
-        <h3 class="card-title">Per-Layer Cache Hit &amp; Hot Experts (L04 - L15)</h3>
+        <h3 class="card-title">Per-Layer Cache Hit &amp; Hot Experts (L02 - L15)</h3>
         <div id="layer-breakdown" class="stat-sub">Waiting for first turn...</div>
       </div>
     </aside>
@@ -629,8 +666,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
 
       <div class="plots-grid">
-        <img src="/assets/pregate_benchmark_results.png" alt="PreGate Systems Evaluation">
-        <img src="/assets/scout_training_metrics.png" alt="ScoutNet Training Metrics">
+        <img id="img-bench-plot" src="/assets/pregate_benchmark_results.png" alt="PreGate Systems Evaluation">
+        <img id="img-scout-plot" src="/assets/scout_training_metrics.png" alt="ScoutNet Training Metrics">
       </div>
     </div>
   </section>
@@ -650,10 +687,14 @@ function switchTab(name) {
 
 function updateGlobalStatus(data) {
   const pill = document.getElementById('status-pill');
-  pill.textContent = data.status.toUpperCase() + (data.status === 'ready' ? ` (${data.model_key}, K=${data.k_slots})` : '');
+  pill.textContent = data.status.toUpperCase() + (data.status === 'ready' ? ` (${data.model_key}, ${data.transport || 'bf16'}, K=${data.k_slots})` : '');
   pill.className = 'pill ' + (data.status === 'ready' ? 'ready' : data.status === 'error' ? 'error' : 'busy');
   document.getElementById('gpu-pill').textContent = `${data.gpu_name} | ${data.total_vram_gib} GiB VRAM`;
   document.getElementById('k-select').value = String(data.k_slots);
+  if (data.transport) document.getElementById('transport-select').value = String(data.transport);
+  const isInst = data.model_key === 'instruct';
+  document.getElementById('img-bench-plot').src = isInst ? '/assets/pregate_benchmark_results_instruct.png' : '/assets/pregate_benchmark_results.png';
+  document.getElementById('img-scout-plot').src = isInst ? '/assets/scout_training_metrics_instruct.png' : '/assets/scout_training_metrics.png';
   const msel = document.getElementById('model-select');
   msel.value = data.model_key || 'base';
   const instOpt = msel.querySelector('option[value="instruct"]');
@@ -715,9 +756,9 @@ function renderTurnStats(s) {
   document.getElementById('m-dma-sub').textContent =
     `DMA ${s.total_dma_ms.toFixed(1)} ms | Wait ${s.exposed_wait_ms.toFixed(2)} ms | Stall ${s.exposed_stall_ms_tok.toFixed(2)} ms/tok`;
 
-  document.getElementById('m-drift').textContent = `${s.drift_triggers}/${s.drift_checks}`;
+  document.getElementById('m-drift').textContent = `L6:${s.mid_triggers || 0} | L11:${s.drift_triggers}`;
   document.getElementById('m-drift-sub').textContent =
-    `Async: ${s.prefetched_copies}+${s.drift_patch_copies} | Sync Miss: ${s.demand_miss_copies}`;
+    `Async: ${s.prefetched_copies}+${(s.mid_patch_copies || 0) + s.drift_patch_copies} | Sync Miss: ${s.demand_miss_copies}`;
 
   const chips = document.getElementById('expert-chips');
   if (s.top_global_experts && s.top_global_experts.length) {
@@ -871,13 +912,14 @@ async function reloadK() {
   if (isBusy) return;
   const k = Number(document.getElementById('k-select').value);
   const modelKey = document.getElementById('model-select').value;
+  const transport = document.getElementById('transport-select').value;
   isBusy = true;
-  document.getElementById('status-pill').textContent = `RELOADING (${modelKey}, K=${k})...`;
+  document.getElementById('status-pill').textContent = `RELOADING (${modelKey}, ${transport}, K=${k})...`;
   document.getElementById('status-pill').className = 'pill busy';
   await fetch('/api/reload', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ k, model: modelKey }),
+    body: JSON.stringify({ k, model: modelKey, transport }),
   });
   isBusy = false;
   await pollStatus();
@@ -896,12 +938,13 @@ async function toggleModelPower() {
   } else {
     const k = Number(document.getElementById('k-select').value || 16);
     const modelKey = document.getElementById('model-select').value;
-    document.getElementById('status-pill').textContent = `LOADING (${modelKey}, K=${k})...`;
+    const transport = document.getElementById('transport-select').value;
+    document.getElementById('status-pill').textContent = `LOADING (${modelKey}, ${transport}, K=${k})...`;
     document.getElementById('status-pill').className = 'pill busy';
     await fetch('/api/reload', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ k, model: modelKey }),
+      body: JSON.stringify({ k, model: modelKey, transport }),
     });
   }
   isBusy = false;
@@ -1034,10 +1077,18 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
 
             if parsed.path.startswith("/assets/"):
                 fname = os.path.basename(parsed.path)
-                if fname not in ("pregate_benchmark_results.png", "scout_training_metrics.png"):
+                allowed_imgs = (
+                    "pregate_benchmark_results.png",
+                    "pregate_benchmark_results_instruct.png",
+                    "scout_training_metrics.png",
+                    "scout_training_metrics_instruct.png",
+                )
+                if fname not in allowed_imgs:
                     self.send_error(404)
                     return
                 fpath = os.path.join(ASSETS_DIR, fname)
+                if not os.path.exists(fpath) and fname.endswith("_instruct.png"):
+                    fpath = os.path.join(ASSETS_DIR, fname.replace("_instruct.png", ".png"))
                 if not os.path.exists(fpath):
                     self.send_error(404)
                     return
@@ -1080,13 +1131,17 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                 req = self._read_json()
                 new_k = int(req.get("k", state.k_slots))
                 new_model = str(req.get("model", state.model_key))
+                new_transport = str(req.get("transport", state.transport))
                 if new_k not in (8, 12, 16, 24):
                     self._send_json(400, {"error": "Unsupported K"})
                     return
                 if new_model not in ("base", "instruct"):
                     self._send_json(400, {"error": "Unsupported model"})
                     return
-                state.load(new_k, model_key=new_model)
+                if new_transport not in ("bf16", "int8"):
+                    self._send_json(400, {"error": "Unsupported transport"})
+                    return
+                state.load(new_k, model_key=new_model, transport=new_transport)
                 self._send_json(200, state.snapshot())
                 return
 
@@ -1103,8 +1158,12 @@ def make_handler(state: EngineState) -> type[BaseHTTPRequestHandler]:
                     try:
                         state.status = "comparing"
                         state._unload_unlocked()
-                        reg = chat_mod._spawn_compare_worker("regular", prompt, k_slots, max_tok, model_key=state.model_key)
-                        pg = chat_mod._spawn_compare_worker("pregate", prompt, k_slots, max_tok, model_key=state.model_key)
+                        reg = chat_mod._spawn_compare_worker(
+                            "regular", prompt, k_slots, max_tok, model_key=state.model_key, transport=state.transport, use_pack_cache=state.use_pack_cache
+                        )
+                        pg = chat_mod._spawn_compare_worker(
+                            "pregate", prompt, k_slots, max_tok, model_key=state.model_key, transport=state.transport, use_pack_cache=state.use_pack_cache
+                        )
                         reg_toks = reg["token_ids"]
                         pg_toks = pg["token_ids"]
                         n_cmp = min(len(reg_toks), len(pg_toks))
@@ -1296,14 +1355,21 @@ def main() -> None:
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Bind host")
     parser.add_argument("--port", type=int, default=7860, help="Bind port")
     parser.add_argument("--k", type=int, default=16, help="Initial hot VRAM cache slots/layer")
+    parser.add_argument("--transport", type=str, default="bf16", choices=["bf16", "int8"], help="Offloaded expert transport")
+    parser.add_argument("--no-pack", action="store_true", help="Disable pre-packed cold-start cache files")
     args = parser.parse_args()
 
-    state = EngineState(initial_k=args.k, initial_model=args.model)
-    loader_thread = threading.Thread(target=state.load, args=(args.k, state.model_key), daemon=True)
+    state = EngineState(
+        initial_k=args.k,
+        initial_model=args.model,
+        initial_transport=args.transport,
+        use_pack_cache=not args.no_pack,
+    )
+    loader_thread = threading.Thread(target=state.load, args=(args.k, state.model_key, state.transport), daemon=True)
     loader_thread.start()
 
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
-    print(f"PreGate Studio UI running at http://{args.host}:{args.port} (loading {state.model_key}, K={args.k} in background...)")
+    print(f"PreGate Studio UI running at http://{args.host}:{args.port} (loading {state.model_key}, {args.transport}, K={args.k} in background...)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

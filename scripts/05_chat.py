@@ -10,7 +10,7 @@ Modes:
 
   2. Side-by-Side Comparison (isolated subprocesses, safe for 16 GB VRAM):
        python scripts/05_chat.py --compare [--prompt "..."] [--k 16] [--max-new-tokens 96]
-     Runs both Unmodified Resident OLMoE-1B-7B (~14.41 GiB) and PreGate (~6.43 GiB)
+     Runs both Unmodified Resident OLMoE-1B-7B (~14.41 GiB) and PreGate (~5.32 GiB)
      sequentially in clean worker processes and prints output parity + resource tables.
 """
 
@@ -342,13 +342,14 @@ def summarize_turn_telemetry(
     peak_res_gib = torch.cuda.max_memory_reserved() / (1024**3)
 
     hit_rate = 100.0 * tel.decode_expert_hits / max(1, tel.decode_expert_lookups)
-    l13_hits = sum(tel.per_layer_decode_hits[l] for l in (13, 14, 15))
-    l13_lookups = sum(tel.per_layer_decode_lookups[l] for l in (13, 14, 15))
+    deep_layers = [l for l in offloaded_layers if l >= 13]
+    l13_hits = sum(tel.per_layer_decode_hits[l] for l in deep_layers)
+    l13_lookups = sum(tel.per_layer_decode_lookups[l] for l in deep_layers)
     deep_hit = 100.0 * l13_hits / max(1, l13_lookups)
 
     tok_s = gen_tokens / max(elapsed_sec, 1e-6)
     exposed_stall_tok = (tel.total_exposed_wait_ms + tel.total_exposed_miss_dma_ms) / max(1, gen_tokens)
-    pred_ms_tok = (tel.total_scout_ms + tel.total_drift_ms) / max(1, tel.scout_invocations)
+    pred_ms_tok = (tel.total_scout_ms + getattr(tel, "total_mid_ms", 0.0) + tel.total_drift_ms) / max(1, tel.scout_invocations)
 
     layer_stats = {}
     overall_offloaded_counts: Counter[int] = Counter()
@@ -386,9 +387,12 @@ def summarize_turn_telemetry(
         "decode_lookups": tel.decode_expert_lookups,
         "deep_hit_rate_pct": deep_hit,
         "scout_invocations": tel.scout_invocations,
+        "mid_checks": getattr(tel, "mid_checks", 0),
+        "mid_triggers": getattr(tel, "mid_triggers", 0),
         "drift_checks": tel.drift_checks,
         "drift_triggers": tel.drift_triggers,
         "prefetched_copies": tel.prefetched_experts_copied,
+        "mid_patch_copies": getattr(tel, "mid_patch_copies", 0),
         "drift_patch_copies": tel.drift_patch_copies,
         "demand_miss_copies": tel.demand_miss_copies,
         "total_dma_ms": tel.total_dma_ms,
@@ -396,6 +400,7 @@ def summarize_turn_telemetry(
         "exposed_miss_dma_ms": tel.total_exposed_miss_dma_ms,
         "exposed_stall_ms_tok": exposed_stall_tok,
         "pred_ms_tok": pred_ms_tok,
+        "offloaded_layers": list(offloaded_layers),
         "top_global_experts": overall_offloaded_counts.most_common(10),
         "layer_stats": layer_stats,
     }
@@ -407,6 +412,8 @@ def print_compact_turn_stats(stats: dict[str, Any], k_slots: int) -> None:
         if stats["total_dma_ms"] > 0
         else 100.0
     )
+    layers = stats.get("offloaded_layers") or sorted(stats["layer_stats"].keys())
+    layer_span = f"L{layers[0]}-{layers[-1]}"
     top_exp_str = ", ".join(f"E{eid}({cnt})" for eid, cnt in stats["top_global_experts"][:6])
     print("\n" + "-" * 78)
     print(
@@ -424,6 +431,7 @@ def print_compact_turn_stats(stats: dict[str, Any], k_slots: int) -> None:
     print(
         f"[Cache] Decode Hit: {stats['decode_hit_rate_pct']:.2f}% ({stats['decode_hits']}/{stats['decode_lookups']}) | "
         f"L13-15 Hit: {stats['deep_hit_rate_pct']:.2f}% | "
+        f"MidGuard: {stats.get('mid_triggers', 0)}/{stats.get('mid_checks', 0)} | "
         f"DriftGuard: {stats['drift_triggers']}/{stats['drift_checks']}"
     )
     print(
@@ -431,13 +439,14 @@ def print_compact_turn_stats(stats: dict[str, Any], k_slots: int) -> None:
         f"wait={stats['exposed_wait_ms']:.2f} ms) | Miss Sync={stats['demand_miss_copies']} | "
         f"Stall: {stats['exposed_stall_ms_tok']:.2f} ms/tok"
     )
-    print(f"[Exprt] Top Active Offloaded Experts (L4-15): {top_exp_str if top_exp_str else 'prefill-only (<2 decode toks)'}")
-    print("-" * 78 + " (type /experts for L4-15 breakdown)")
+    print(f"[Exprt] Top Active Offloaded Experts ({layer_span}): {top_exp_str if top_exp_str else 'prefill-only (<2 decode toks)'}")
+    print("-" * 78 + f" (type /experts for {layer_span} breakdown)")
 
 
 def print_expert_breakdown(stats: dict[str, Any]) -> None:
+    layers = sorted(stats["layer_stats"].keys())
     print("\n" + "=" * 78)
-    print("PER-LAYER ROUTER ACTIVATION & VRAM CACHE BREAKDOWN (L4 -> L15)")
+    print(f"PER-LAYER ROUTER ACTIVATION & VRAM CACHE BREAKDOWN (L{layers[0]} -> L{layers[-1]})")
     print("=" * 78)
     print(f"{'Layer':>5} | {'Decode Hit':>11} | {'Hits/Lookups':>13} | {'Unique':>6} | Top Activated Experts (count)")
     print("-" * 78)
@@ -465,7 +474,7 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         )
 
     device = torch.device("cuda")
-    tokenizer = AutoTokenizer.from_pretrained(eng.MODEL_ID)
+    tokenizer = eng.load_pretrained_fast(AutoTokenizer, eng.MODEL_ID)
     drift_ckpt = torch.load(eng.DRIFT_CKPT_PATH, map_location="cpu", weights_only=True)
 
     model, coordinator, pinned_pool, vram_cache, _ = eng.build_pregate_engine(
@@ -475,6 +484,8 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
         enable_scout=True,
         enable_drift_guard=True,
         stateless_naive=False,
+        transport=args.transport,
+        use_pack_cache=not args.no_pack,
     )
 
     tracker = ExpertActivityTracker()
@@ -538,9 +549,9 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
             continue
         if user_input.lower().startswith("/compare"):
             print(
-                "[Note] Regular OLMoE needs 14.41 GiB VRAM and cannot load alongside active PreGate (6.43 GiB) on a 16 GB GPU.\n"
+                "[Note] Regular OLMoE needs ~14.41 GiB VRAM and cannot load alongside active PreGate on a 16 GB GPU.\n"
                 f"To run a side-by-side comparison on your prompt safely, exit chat and run:\n"
-                f"  .\\venv\\Scripts\\python.exe scripts\\05_chat.py --compare --k {args.k} --prompt \"Your prompt here\""
+                f"  .\\venv\\Scripts\\python.exe scripts\\05_chat.py --compare --k {args.k} --transport {args.transport} --prompt \"Your prompt here\""
             )
             continue
 
@@ -663,17 +674,23 @@ def run_interactive_chat(args: argparse.Namespace) -> None:
 # ==============================================================================
 
 def _run_compare_worker(
-    mode: str, prompt: str, k_slots: int, max_new_tokens: int, model_key: str = "base"
+    mode: str,
+    prompt: str,
+    k_slots: int,
+    max_new_tokens: int,
+    model_key: str = "base",
+    transport: str = "bf16",
+    use_pack_cache: bool = True,
 ) -> dict[str, Any]:
     eng = load_engine_module()
     resolve_model_choice(model_key, eng)
     device = torch.device("cuda")
-    tokenizer = AutoTokenizer.from_pretrained(eng.MODEL_ID)
+    tokenizer = eng.load_pretrained_fast(AutoTokenizer, eng.MODEL_ID)
 
     if mode == "regular":
         t_load0 = time.perf_counter()
-        model = AutoModelForCausalLM.from_pretrained(
-            eng.MODEL_ID, dtype=torch.bfloat16, device_map="auto"
+        model = eng.load_pretrained_fast(
+            AutoModelForCausalLM, eng.MODEL_ID, dtype=torch.bfloat16, device_map="auto"
         )
         model.eval()
         tracker = ExpertActivityTracker()
@@ -745,6 +762,8 @@ def _run_compare_worker(
         enable_scout=True,
         enable_drift_guard=True,
         stateless_naive=False,
+        transport=transport,
+        use_pack_cache=use_pack_cache,
     )
     tracker = ExpertActivityTracker()
     tracker.attach(model)
@@ -809,7 +828,13 @@ def _run_compare_worker(
 
 
 def _spawn_compare_worker(
-    mode: str, prompt: str, k_slots: int, max_new_tokens: int, model_key: str = "base"
+    mode: str,
+    prompt: str,
+    k_slots: int,
+    max_new_tokens: int,
+    model_key: str = "base",
+    transport: str = "bf16",
+    use_pack_cache: bool = True,
 ) -> dict[str, Any]:
     cmd = [
         sys.executable,
@@ -824,7 +849,11 @@ def _spawn_compare_worker(
         str(k_slots),
         "--max-new-tokens",
         str(max_new_tokens),
+        "--transport",
+        transport,
     ]
+    if not use_pack_cache:
+        cmd.append("--no-pack")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     for line in reversed(proc.stdout.splitlines()):
         if line.startswith("COMPARE_JSON:"):
@@ -832,17 +861,24 @@ def _spawn_compare_worker(
     raise RuntimeError(f"Worker '{mode}' did not emit COMPARE_JSON:\n{proc.stdout}\n{proc.stderr}")
 
 
-def run_comparison(prompt: str, k_slots: int, max_new_tokens: int, model_key: str = "base") -> None:
+def run_comparison(
+    prompt: str,
+    k_slots: int,
+    max_new_tokens: int,
+    model_key: str = "base",
+    transport: str = "bf16",
+    use_pack_cache: bool = True,
+) -> None:
     print("=" * 78)
-    print(f"SIDE-BY-SIDE COMPARISON: REGULAR OLMoE ({model_key}) vs. PREGATE (K={k_slots})")
+    print(f"SIDE-BY-SIDE COMPARISON: REGULAR OLMoE ({model_key}) vs. PREGATE (K={k_slots}, {transport})")
     print("=" * 78)
     print(f"Prompt ({max_new_tokens} max new tokens):\n  {prompt}\n")
 
     print("[1/2] Running Regular OLMoE-1B-7B (Full VRAM baseline)...")
-    reg = _spawn_compare_worker("regular", prompt, k_slots, max_new_tokens, model_key=model_key)
+    reg = _spawn_compare_worker("regular", prompt, k_slots, max_new_tokens, model_key=model_key, transport=transport, use_pack_cache=use_pack_cache)
 
-    print(f"[2/2] Running PreGate Triple-AI (K={k_slots} + 9.00 GiB pinned DDR5)...")
-    pg = _spawn_compare_worker("pregate", prompt, k_slots, max_new_tokens, model_key=model_key)
+    print(f"[2/2] Running PreGate 3-Stage Cascade (K={k_slots}, {transport} pinned DDR5)...")
+    pg = _spawn_compare_worker("pregate", prompt, k_slots, max_new_tokens, model_key=model_key, transport=transport, use_pack_cache=use_pack_cache)
 
     reg_toks = reg["token_ids"]
     pg_toks = pg["token_ids"]
@@ -857,7 +893,7 @@ def run_comparison(prompt: str, k_slots: int, max_new_tokens: int, model_key: st
     print(f"Exact Token Parity : {matches}/{n_cmp} tokens identical ({100.0 * matches / max(1, n_cmp):.2f}%)")
     print("\n--- Regular OLMoE Output ---")
     print(reg["reply"].strip())
-    print(f"\n--- PreGate (K={k_slots}) Output ---")
+    print(f"\n--- PreGate (K={k_slots}, {transport}) Output ---")
     print(pg["reply"].strip())
 
     print("\n" + "=" * 78)
@@ -865,7 +901,7 @@ def run_comparison(prompt: str, k_slots: int, max_new_tokens: int, model_key: st
     print("=" * 78)
     print(
         "| Metric | Regular OLMoE (Full VRAM) | "
-        f"PreGate Triple-AI (K={k_slots}) |"
+        f"PreGate 3-Stage Cascade (K={k_slots}) |"
     )
     print("| :--- | ---: | ---: |")
     print(f"| Peak VRAM Allocated (GiB) | {reg['peak_alloc_gib']:.2f} | {pg['peak_alloc_gib']:.2f} |")
@@ -874,12 +910,12 @@ def run_comparison(prompt: str, k_slots: int, max_new_tokens: int, model_key: st
     print(f"| Process Host RSS (GiB) | {reg['proc_rss_gib']:.2f} | {pg['proc_rss_gib']:.2f} |")
     print(f"| Decode Cache Hit Rate | {reg['decode_hit_pct']:.2f}% | {pg['decode_hit_pct']:.2f}% |")
     print(f"| Deep Layer L13-15 Hit Rate | {reg['deep_hit_pct']:.2f}% | {pg['deep_hit_pct']:.2f}% |")
-    print(f"| ScoutNet + DriftGuard (ms/tok) | {reg['pred_ms_tok']:.3f} | {pg['pred_ms_tok']:.3f} |")
+    print(f"| Cascade Predictors (ms/tok) | {reg['pred_ms_tok']:.3f} | {pg['pred_ms_tok']:.3f} |")
     print(f"| Exposed PCIe Stall (ms/tok) | {reg['exposed_stall_ms_tok']:.2f} | {pg['exposed_stall_ms_tok']:.2f} |")
     print(f"| Throughput (tok/s) | {reg['tok_s']:.2f} | {pg['tok_s']:.2f} |")
     reg_exp = ", ".join(f"E{e}({c})" for e, c in reg["top_experts"][:5])
     pg_exp = ", ".join(f"E{e}({c})" for e, c in pg["top_experts"][:5])
-    print(f"| Top L4-15 Experts | {reg_exp} | {pg_exp} |")
+    print(f"| Top Offloaded Experts | {reg_exp} | {pg_exp} |")
     print("=" * 78)
 
 
@@ -887,6 +923,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Interactive Chat & Regular-vs-PreGate Comparator")
     parser.add_argument("--model", type=str, default="auto", choices=["auto", "base", "instruct"], help="Model variant")
     parser.add_argument("--k", type=int, default=16, help="Hot VRAM cache slots per layer (e.g., 8, 12, 16, 24)")
+    parser.add_argument("--transport", type=str, default="bf16", choices=["bf16", "int8"], help="Offloaded expert transport format")
+    parser.add_argument("--no-pack", action="store_true", help="Disable pre-packed cold-start cache files")
     parser.add_argument("--max-new-tokens", type=int, default=2048, help="Max tokens per reply")
     parser.add_argument("--temp", type=float, default=0.2, help="Sampling temperature (0 = greedy)")
     parser.add_argument("--raw", action="store_true", help="Use raw prompt completion instead of User/Assistant wrapper")
@@ -904,12 +942,27 @@ def main() -> None:
     resolved_model = resolve_model_choice(args.model, eng_tmp)
 
     if args.worker is not None:
-        res = _run_compare_worker(args.worker, args.prompt, args.k, args.max_new_tokens, model_key=resolved_model)
+        res = _run_compare_worker(
+            args.worker,
+            args.prompt,
+            args.k,
+            args.max_new_tokens,
+            model_key=resolved_model,
+            transport=args.transport,
+            use_pack_cache=not args.no_pack,
+        )
         print("COMPARE_JSON:" + json.dumps(res))
         return
 
     if args.compare:
-        run_comparison(args.prompt, k_slots=args.k, max_new_tokens=args.max_new_tokens, model_key=resolved_model)
+        run_comparison(
+            args.prompt,
+            k_slots=args.k,
+            max_new_tokens=args.max_new_tokens,
+            model_key=resolved_model,
+            transport=args.transport,
+            use_pack_cache=not args.no_pack,
+        )
         return
 
     run_interactive_chat(args)

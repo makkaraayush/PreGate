@@ -29,6 +29,7 @@ from typing import Any
 
 from accelerate import init_empty_weights
 from safetensors import safe_open
+from safetensors.torch import save_file as save_safetensors
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -1511,13 +1512,14 @@ def build_pregate_engine(
     stateless_naive: bool = False,
     static_seed_experts: dict[int, list[int]] | None = None,
     transport: str = TRANSPORT_DEFAULT,
+    use_pack_cache: bool = True,
 ) -> tuple[AutoModelForCausalLM, PreGateCoordinator, PinnedExpertPool, VRAMExpertCache, list[Any]]:
     """
-    Zero-copy streaming loader for PreGate:
+    Zero-copy streaming loader for PreGate with pre-packed cold-cache acceleration:
       - Instantiates OLMoE skeleton on meta device (0 RAM / 0 VRAM)
       - Allocates VRAMExpertCache (K slots/layer) and PinnedExpertPool directly
-      - Streams safetensors shards straight into GPU (resident weights) and pinned DDR5
-        (int8 6.01 MiB/expert or bf16 12.00 MiB/expert), avoiding unpinned staging copies.
+      - On subsequent runs, streams pregate_resident.safetensors directly to GPU and
+        pregate_offload_{transport}.bin straight into pinned DDR5 RAM (~2-4s cold start).
     """
     print("\n" + "=" * 72)
     print(f"PHASE 1: LOADING PREGATE RUNTIME (K={cache_slots}, transport={transport}, scout={enable_scout}, drift={enable_drift_guard}, naive={stateless_naive})")
@@ -1599,18 +1601,40 @@ def build_pregate_engine(
         target_layers=target_layers,
     )
 
-    # 3. Pre-allocate resident Layers fused 3D expert tensors on GPU & offloaded layers
-    # packed pinned host buffers (avoiding duplicate unpinned copies)
-    for layer_idx in resident_layers:
-        exp_mod = model.model.layers[layer_idx].mlp.experts
-        exp_mod.gate_up_proj = nn.Parameter(
-            torch.empty((NUM_EXPERTS, 2 * inter_dim, hidden_dim), device=device, dtype=torch.bfloat16),
-            requires_grad=False,
-        )
-        exp_mod.down_proj = nn.Parameter(
-            torch.empty((NUM_EXPERTS, hidden_dim, inter_dim), device=device, dtype=torch.bfloat16),
-            requires_grad=False,
-        )
+    # 3. Check if valid pre-packed cold cache exists (skips 7-shard safetensors slicing/quantization)
+    pack_res_path = os.path.join(CHECKPOINTS_DIR, "pregate_resident.safetensors")
+    pack_bin_path = os.path.join(CHECKPOINTS_DIR, f"pregate_offload_{transport}.bin")
+    pack_meta_path = os.path.join(CHECKPOINTS_DIR, f"pregate_pack_{transport}.json")
+    pack_valid = False
+    if use_pack_cache and os.path.exists(pack_res_path) and os.path.exists(pack_bin_path) and os.path.exists(pack_meta_path):
+        try:
+            with open(pack_meta_path, "r", encoding="utf-8") as mf:
+                pm = json.load(mf)
+            pack_valid = (
+                pm.get("version") == 1
+                and pm.get("model_id") == MODEL_ID
+                and pm.get("transport") == transport
+                and pm.get("resident_layers") == resident_layers
+                and pm.get("target_layers") == target_layers
+                and pm.get("hidden_dim") == hidden_dim
+                and pm.get("inter_dim") == inter_dim
+                and os.path.getsize(pack_bin_path) == pm.get("total_offload_bytes")
+            )
+        except Exception:
+            pack_valid = False
+
+    # Allocate pinned DDR5 host buffers for offloaded layers; pre-allocate resident GPU buffers only on HF build
+    if not pack_valid:
+        for layer_idx in resident_layers:
+            exp_mod = model.model.layers[layer_idx].mlp.experts
+            exp_mod.gate_up_proj = nn.Parameter(
+                torch.empty((NUM_EXPERTS, 2 * inter_dim, hidden_dim), device=device, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
+            exp_mod.down_proj = nn.Parameter(
+                torch.empty((NUM_EXPERTS, hidden_dim, inter_dim), device=device, dtype=torch.bfloat16),
+                requires_grad=False,
+            )
 
     pinned_layers = 0
     pageable_fallback_layers: list[int] = []
@@ -1651,15 +1675,6 @@ def build_pregate_engine(
     # Materialize rotary_emb buffer directly on GPU (not stored in safetensors)
     model.model.rotary_emb = OlmoeRotaryEmbedding(config=config).to(device)
 
-    # 4. Stream safetensors shards straight into GPU or PinnedExpertPool
-    index_path = cached_file_fast(MODEL_ID, "model.safetensors.index.json")
-    with open(index_path, "r", encoding="utf-8") as f:
-        weight_map: dict[str, str] = json.load(f)["weight_map"]
-
-    shard_to_keys: dict[str, list[str]] = {}
-    for key, shard_name in weight_map.items():
-        shard_to_keys.setdefault(shard_name, []).append(key)
-
     def _assign_module_param(full_name: str, tensor_gpu: torch.Tensor) -> None:
         parts = full_name.split(".")
         mod: Any = model
@@ -1667,41 +1682,123 @@ def build_pregate_engine(
             mod = mod[int(p)] if p.isdigit() else getattr(mod, p)
         setattr(mod, parts[-1], nn.Parameter(tensor_gpu, requires_grad=False))
 
-    for shard_name in sorted(shard_to_keys.keys()):
-        shard_path = cached_file_fast(MODEL_ID, shard_name)
-        with safe_open(shard_path, framework="pt", device="cpu") as sf:
-            for key in shard_to_keys[shard_name]:
-                t = sf.get_tensor(key)
-                if ".mlp.experts." in key:
-                    # Key format: model.layers.{L}.mlp.experts.{E}.{gate_proj|up_proj|down_proj}.weight
-                    parts = key.split(".")
-                    layer_idx = int(parts[2])
-                    eid = int(parts[5])
-                    proj_name = parts[6]
+    # 4. Fast pre-packed cold loader OR zero-copy safetensors builder
+    load_mode = "prepacked" if pack_valid else "safetensors"
+    if pack_valid:
+        # Use device="cpu" mmap + .to(device) so safetensors never calls cuMemHostAlloc on top of pinned DDR5
+        with safe_open(pack_res_path, framework="pt", device="cpu") as sf:
+            for key in sf.keys():
+                _assign_module_param(key, sf.get_tensor(key).to(device=device))
+        with open(pack_bin_path, "rb", buffering=0) as bf:
+            for layer_idx in target_layers:
+                buf_u8 = pinned_pool.packed[layer_idx].view(torch.uint8).reshape(-1)
+                mv = memoryview(buf_u8.numpy())
+                nbytes = len(mv)
+                pos = 0
+                while pos < nbytes:
+                    chunk = min(256 * 1024 * 1024, nbytes - pos)
+                    got = bf.readinto(mv[pos : pos + chunk])
+                    if not got:
+                        raise EOFError(f"Unexpected EOF reading {pack_bin_path} at layer {layer_idx}")
+                    pos += got
+    else:
+        index_path = cached_file_fast(MODEL_ID, "model.safetensors.index.json")
+        with open(index_path, "r", encoding="utf-8") as f:
+            weight_map: dict[str, str] = json.load(f)["weight_map"]
 
-                    if layer_idx in resident_layers:
-                        exp_mod = model.model.layers[layer_idx].mlp.experts
-                        t_gpu = t.to(device=device, dtype=torch.bfloat16)
-                        if proj_name == "gate_proj":
-                            exp_mod.gate_up_proj.data[eid, :inter_dim, :].copy_(t_gpu)
-                        elif proj_name == "up_proj":
-                            exp_mod.gate_up_proj.data[eid, inter_dim:, :].copy_(t_gpu)
-                        elif proj_name == "down_proj":
-                            exp_mod.down_proj.data[eid].copy_(t_gpu)
-                    else:
-                        if transport == "int8":
-                            pinned_pool.write_quantized_proj(layer_idx, eid, proj_name, t)
-                        else:
-                            dst = pinned_pool.packed[layer_idx][eid]
-                            t_bf16 = t.to(dtype=torch.bfloat16)
+        shard_to_keys: dict[str, list[str]] = {}
+        for key, shard_name in weight_map.items():
+            shard_to_keys.setdefault(shard_name, []).append(key)
+
+        save_resident = use_pack_cache and not os.path.exists(pack_res_path)
+        resident_cpu: dict[str, torch.Tensor] = {}
+
+        for shard_name in sorted(shard_to_keys.keys()):
+            shard_path = cached_file_fast(MODEL_ID, shard_name)
+            with safe_open(shard_path, framework="pt", device="cpu") as sf:
+                for key in shard_to_keys[shard_name]:
+                    t = sf.get_tensor(key)
+                    if ".mlp.experts." in key:
+                        parts = key.split(".")
+                        layer_idx = int(parts[2])
+                        eid = int(parts[5])
+                        proj_name = parts[6]
+
+                        if layer_idx in resident_layers:
+                            exp_mod = model.model.layers[layer_idx].mlp.experts
+                            t_gpu = t.to(device=device, dtype=torch.bfloat16)
                             if proj_name == "gate_proj":
-                                dst[:inter_dim, :].copy_(t_bf16)
+                                exp_mod.gate_up_proj.data[eid, :inter_dim, :].copy_(t_gpu)
                             elif proj_name == "up_proj":
-                                dst[inter_dim : 2 * inter_dim, :].copy_(t_bf16)
+                                exp_mod.gate_up_proj.data[eid, inter_dim:, :].copy_(t_gpu)
                             elif proj_name == "down_proj":
-                                dst[2 * inter_dim :, :].copy_(t_bf16.contiguous().view(inter_dim, hidden_dim))
-                else:
-                    _assign_module_param(key, t.to(device=device, dtype=torch.bfloat16))
+                                exp_mod.down_proj.data[eid].copy_(t_gpu)
+                        else:
+                            if transport == "int8":
+                                pinned_pool.write_quantized_proj(layer_idx, eid, proj_name, t)
+                            else:
+                                dst = pinned_pool.packed[layer_idx][eid]
+                                t_bf16 = t.to(dtype=torch.bfloat16)
+                                if proj_name == "gate_proj":
+                                    dst[:inter_dim, :].copy_(t_bf16)
+                                elif proj_name == "up_proj":
+                                    dst[inter_dim : 2 * inter_dim, :].copy_(t_bf16)
+                                elif proj_name == "down_proj":
+                                    dst[2 * inter_dim :, :].copy_(t_bf16.contiguous().view(inter_dim, hidden_dim))
+                    else:
+                        t_bf16 = t.to(dtype=torch.bfloat16)
+                        _assign_module_param(key, t_bf16.to(device=device))
+                        if save_resident:
+                            resident_cpu[key] = t_bf16
+
+        if use_pack_cache:
+            try:
+                if save_resident:
+                    for layer_idx in resident_layers:
+                        exp_mod = model.model.layers[layer_idx].mlp.experts
+                        resident_cpu[f"model.layers.{layer_idx}.mlp.experts.gate_up_proj"] = exp_mod.gate_up_proj.detach().cpu()
+                        resident_cpu[f"model.layers.{layer_idx}.mlp.experts.down_proj"] = exp_mod.down_proj.detach().cpu()
+                    tmp_res = pack_res_path + ".tmp"
+                    save_safetensors(resident_cpu, tmp_res)
+                    os.replace(tmp_res, pack_res_path)
+                resident_cpu.clear()
+
+                tmp_bin = pack_bin_path + ".tmp"
+                with open(tmp_bin, "wb", buffering=0) as bf:
+                    for layer_idx in target_layers:
+                        buf_u8 = pinned_pool.packed[layer_idx].view(torch.uint8).reshape(-1)
+                        mv = memoryview(buf_u8.numpy())
+                        nbytes = len(mv)
+                        pos = 0
+                        while pos < nbytes:
+                            chunk = min(64 * 1024 * 1024, nbytes - pos)
+                            written = bf.write(mv[pos : pos + chunk])
+                            pos += written
+                os.replace(tmp_bin, pack_bin_path)
+
+                meta_tmp = pack_meta_path + ".tmp"
+                with open(meta_tmp, "w", encoding="utf-8") as mf:
+                    json.dump(
+                        {
+                            "version": 1,
+                            "model_id": MODEL_ID,
+                            "transport": transport,
+                            "resident_layers": resident_layers,
+                            "target_layers": target_layers,
+                            "hidden_dim": hidden_dim,
+                            "inter_dim": inter_dim,
+                            "total_offload_bytes": pinned_pool.total_bytes,
+                        },
+                        mf,
+                        indent=2,
+                    )
+                os.replace(meta_tmp, pack_meta_path)
+                print(f"[PackCache] Saved fast startup pack -> {pack_bin_path}")
+            except Exception as exc:
+                print(f"[PackCache] Warning: could not write startup pack ({exc})")
+            finally:
+                resident_cpu.clear()
+                gc.collect()
 
     # Verify zero meta tensors remain on the model
     for name, param in model.named_parameters():
@@ -1739,7 +1836,7 @@ def build_pregate_engine(
 
     load_sec = time.perf_counter() - t0
     alloc_mb = torch.cuda.memory_allocated() / (1024**2)
-    print(f"PreGate runtime ready in {load_sec:.2f}s (Resident={resident_layers}, Offloaded=L{target_layers[0]}..L{target_layers[-1]})")
+    print(f"PreGate runtime ready in {load_sec:.2f}s (source={load_mode}, Resident={resident_layers}, Offloaded=L{target_layers[0]}..L{target_layers[-1]})")
     print(
         f"Pinned DDR5 Expert Pool : {pinned_pool.total_bytes / (1024**3):.2f} GiB "
         f"({pinned_pool.total_bytes / 1e9:.2f} GB) across {len(target_layers)}x{NUM_EXPERTS} experts"
@@ -1758,6 +1855,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="PreGate Stage 3 Asynchronous MoE Runtime")
     parser.add_argument("--model", type=str, default="base", choices=["base", "instruct"], help="Model variant")
     parser.add_argument("--transport", type=str, default=TRANSPORT_DEFAULT, choices=["int8", "bf16"], help="Offloaded expert transport format")
+    parser.add_argument("--no-pack", action="store_true", help="Disable pre-packed cold-start cache files")
     parser.add_argument("--recalibrate", action="store_true", help="Re-run unmodified baseline & DriftGuard training")
     parser.add_argument("--phase0-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -1787,6 +1885,7 @@ def main() -> None:
         drift_ckpt=drift_ckpt,
         device=device,
         transport=args.transport,
+        use_pack_cache=not args.no_pack,
     )
 
     # Warm up cuBLAS/SDPA/ScoutNet/DriftGuard CUDA kernels (2 tokens) before resetting

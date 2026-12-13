@@ -208,6 +208,8 @@ def main() -> None:
     parser.add_argument("--k", type=int, default=16)
     parser.add_argument("--max-new-tokens", type=int, default=2048)
     parser.add_argument("--temp", type=float, default=0.2)
+    parser.add_argument("--transport", type=str, default="bf16", choices=["bf16", "int8"])
+    parser.add_argument("--no-pack", action="store_true")
     args = parser.parse_args()
 
     eng = _load_mod("pregate_engine", os.path.join(SCRIPTS_DIR, "03_async_engine.py"))
@@ -215,7 +217,7 @@ def main() -> None:
 
     mkey = chat_mod.resolve_model_choice(args.model, eng)
     device = torch.device("cuda")
-    tokenizer = AutoTokenizer.from_pretrained(eng.MODEL_ID)
+    tokenizer = eng.load_pretrained_fast(AutoTokenizer, eng.MODEL_ID)
     drift_ckpt = torch.load(eng.DRIFT_CKPT_PATH, map_location="cpu", weights_only=True)
 
     model, coordinator, pinned_pool, vram_cache, _ = eng.build_pregate_engine(
@@ -225,6 +227,8 @@ def main() -> None:
         enable_scout=True,
         enable_drift_guard=True,
         stateless_naive=False,
+        transport=args.transport,
+        use_pack_cache=not args.no_pack,
     )
     tracker = chat_mod.ExpertActivityTracker()
     tracker.attach(model)
@@ -324,7 +328,7 @@ def main() -> None:
         )
         anomalies = detect_anomalies(reply, gen_toks, safe_max_new)
 
-        # Accumulate 64-expert profile summed across offloaded layers L4..L15 for domain specialization study
+        # Accumulate 64-expert profile summed across offloaded layers L2..L15 for domain specialization study
         vec_64 = [0] * 64
         for l in eng.OFFLOADED_LAYERS:
             for eid, cnt in tracker.per_layer_counts[l].items():
@@ -347,6 +351,8 @@ def main() -> None:
             "exposed_stall_ms_tok": round(stats["exposed_stall_ms_tok"], 2),
             "dma_ms": round(stats["total_dma_ms"], 1),
             "wait_ms": round(stats["exposed_wait_ms"], 2),
+            "mid_triggers": stats.get("mid_triggers", 0),
+            "mid_checks": stats.get("mid_checks", 0),
             "drift_triggers": stats["drift_triggers"],
             "drift_checks": stats["drift_checks"],
             "top_experts": stats["top_global_experts"][:8],
