@@ -171,8 +171,7 @@ def _reset_vram_cache_to_seed(
     """Restore identical cache residency before each cycle so multi-cycle runs stay fair."""
     for layer_idx in offloaded_layers:
         c = vram_cache.caches[layer_idx]
-        c.expert_to_slot.clear()
-        c.free_slots = list(range(k_slots - 1, -1, -1))
+        c.reset()
         seed_ids = (
             static_seeds[layer_idx][:k_slots]
             if static_seeds is not None
@@ -264,7 +263,7 @@ def run_worker(mode: str, k_slots: int, model_key: str, cycles: int) -> dict[str
     eng = load_engine_module()
     eng.configure_model_variant(model_key)
     device = torch.device("cuda")
-    tokenizer = AutoTokenizer.from_pretrained(eng.MODEL_ID)
+    tokenizer = eng.load_pretrained_fast(AutoTokenizer, eng.MODEL_ID)
 
     if mode == "baseline_vram":
         from transformers import AutoModelForCausalLM
@@ -272,8 +271,11 @@ def run_worker(mode: str, k_slots: int, model_key: str, cycles: int) -> dict[str
         t_load0 = time.perf_counter()
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        base_model = AutoModelForCausalLM.from_pretrained(
-            eng.MODEL_ID, dtype=torch.bfloat16, device_map="auto"
+        base_model = eng.load_pretrained_fast(
+            AutoModelForCausalLM,
+            eng.MODEL_ID,
+            dtype=torch.bfloat16,
+            device_map="auto",
         )
         base_model.eval()
         load_sec = time.perf_counter() - t_load0
