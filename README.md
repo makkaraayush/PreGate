@@ -139,6 +139,12 @@ Across 105 standalone prompts spanning 10 domains (`51,964` total generated toke
 
 ---
 
+## Related Work & Distinction
+
+* **Pre-gated MoE (Hwang, Rhu et al., ISCA 2024, [arXiv:2308.12066](https://arxiv.org/abs/2308.12066)):** While Hwang et al. modify/replace MoE gating routers and fine-tune the model so earlier layers pre-gate downstream experts, **PreGate** leaves original model weights and routers completely unmodified. Instead, it uses external multi-tap predictors (`ScoutNet`, `MidGuard`, `DriftGuard`), sliding-horizon async H2D DMA pacing, and 2-tier `SLRU` caching to preserve **100.00% bit-exact Stock parity** (`320/320` greedy tokens on both Base and Instruct).
+
+---
+
 ## Reproducibility & Quickstart
 
 ### 1. Environment Setup
